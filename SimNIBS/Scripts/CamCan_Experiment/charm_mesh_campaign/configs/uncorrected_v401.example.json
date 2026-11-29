@@ -2,7 +2,7 @@
   "schema_version": 1,
   "campaign_id": "uncorrected-charm-v401-meshes",
   "input": {
-    "manifest": "/mnt/parscratch/users/cop23bi/charm_segmentations_corrected_v1/campaign/cleanup_manifest.tsv",
+    "manifest": "/mnt/parscratch/users/cop23bi/charm_segmentations_corrected_v4_csf7_open3_lcc_no_blood/campaign/cleanup_manifest.tsv",
     "delimiter": "tab",
     "ready_status": "ready",
     "columns": {

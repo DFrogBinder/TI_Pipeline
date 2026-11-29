@@ -18,7 +18,8 @@ def test_uncorrected_v401_example_is_strict_and_separate_from_corrected_outputs(
     assert config.software.module == "SimNIBS/4.0.1-foss-2023a"
     assert config.execution.expected_tasks == 652
     assert config.input.manifest == Path(
-        "/mnt/parscratch/users/cop23bi/charm_segmentations_corrected_v1/"
+        "/mnt/parscratch/users/cop23bi/"
+        "charm_segmentations_corrected_v4_csf7_open3_lcc_no_blood/"
         "campaign/cleanup_manifest.tsv"
     )
     assert config.input.ready_status == "ready"

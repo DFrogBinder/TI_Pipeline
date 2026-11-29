@@ -33,6 +33,8 @@ records every original uncorrected `source_map`, `source_sha256`, and
 `source_bytes` before correction. The workflow never reads the corrected-map
 column or corrected NIfTI files. The actual inventory remains authoritative;
 do not alter the expected count merely to make a blocked preflight pass.
+The configured inventory path was live-audited on Stanage on 29 November 2026:
+it contains 652 ready, unique source-map rows, and all 652 source files exist.
 
 Run these commands from this directory on Stanage after pulling the branch:
 

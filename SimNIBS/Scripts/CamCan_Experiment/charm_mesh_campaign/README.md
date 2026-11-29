@@ -28,8 +28,11 @@ realization IDs such as `seg_001` through `seg_010`.
 
 `configs/uncorrected_v401.example.json` contains the candidate paths and the
 established Stanage resource profile. Its expected 652 tasks are **pending live preflight**.
-The actual collection manifest remains authoritative; do not alter
-the expected count merely to make a blocked preflight pass.
+The input is the 652-row cleanup preflight manifest because that inventory
+records every original uncorrected `source_map`, `source_sha256`, and
+`source_bytes` before correction. The workflow never reads the corrected-map
+column or corrected NIfTI files. The actual inventory remains authoritative;
+do not alter the expected count merely to make a blocked preflight pass.
 
 Run these commands from this directory on Stanage after pulling the branch:
 

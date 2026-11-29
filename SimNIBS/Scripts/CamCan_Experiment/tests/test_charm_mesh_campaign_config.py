@@ -73,7 +73,7 @@ def write_config(tmp_path: Path, payload: dict, name: str = "campaign.json") -> 
 
 
 def test_loads_complete_config_and_resolves_paths_relative_to_config(tmp_path):
-    from charm_mesh_campaign.config import load_campaign_config
+    from charm_mesh_campaign.config import load_campaign_config, normalized_config
 
     config_path = write_config(tmp_path, literal_config())
     config = load_campaign_config(config_path)
@@ -87,7 +87,44 @@ def test_loads_complete_config_and_resolves_paths_relative_to_config(tmp_path):
     assert config.software.expected_version == "4.0.1"
     assert config.software.settings_path is None
     assert config.execution.expected_tasks == 2
+    assert config.input.required_subject_ids == ()
+    assert "required_subject_ids" not in normalized_config(config)["input"]
     assert len(config.sha256) == 64
+
+
+def test_loads_explicit_required_subject_allowlist(tmp_path):
+    from charm_mesh_campaign.config import load_campaign_config, normalized_config
+
+    payload = literal_config()
+    payload["input"]["required_subject_ids"] = ["sub-CC000002", "sub-CC000001"]
+    config = load_campaign_config(write_config(tmp_path, payload))
+
+    assert config.input.required_subject_ids == (
+        "sub-CC000002",
+        "sub-CC000001",
+    )
+    assert normalized_config(config)["input"]["required_subject_ids"] == [
+        "sub-CC000002",
+        "sub-CC000001",
+    ]
+
+
+@pytest.mark.parametrize(
+    "subjects",
+    [
+        ["sub-CC000001", "sub-CC000001"],
+        ["sub-CC000001", ""],
+        ["sub-CC000001", "sub/CC000002"],
+        "sub-CC000001",
+    ],
+)
+def test_rejects_ambiguous_required_subject_allowlist(tmp_path, subjects):
+    from charm_mesh_campaign.config import load_campaign_config
+
+    payload = literal_config()
+    payload["input"]["required_subject_ids"] = subjects
+    with pytest.raises(ValueError, match="required_subject_ids"):
+        load_campaign_config(write_config(tmp_path, payload))
 
 
 def test_explicit_settings_path_is_resolved_relative_to_config(tmp_path):

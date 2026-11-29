@@ -19,22 +19,37 @@ versions, and ambiguous settings are rejected. `realization_id` is part of the
 task identity, so ten independent segmentations of one participant produce ten
 tasks and ten distinct output paths—not 100 meshes.
 
+`input.required_subject_ids` is an optional, ordered, fail-closed subject
+allowlist. When it is present, only those subjects can become tasks; every
+listed subject must occur in the source inventory, and duplicated task
+identities are rejected. The field is included in the configuration hash.
+
 When an inventory has only one segmentation per participant, set the
 `realization_id` column to `null`; the normalized identity is then `seg_001`.
 For repeated segmentations, point it at the inventory column containing stable
 realization IDs such as `seg_001` through `seg_010`.
 
-## Preliminary uncorrected SimNIBS 4.0.1 campaign
+## Preliminary uncorrected SimNIBS 4.0.1 repeatability campaign
 
-`configs/uncorrected_v401.example.json` contains the candidate paths and the
-established Stanage resource profile. Its expected 652 tasks are **pending live preflight**.
-The input is the 652-row cleanup preflight manifest because that inventory
-records every original uncorrected `source_map`, `source_sha256`, and
-`source_bytes` before correction. The workflow never reads the corrected-map
-column or corrected NIfTI files. The actual inventory remains authoritative;
-do not alter the expected count merely to make a blocked preflight pass.
-The configured inventory path was live-audited on Stanage on 29 November 2026:
-it contains 652 ready, unique source-map rows, and all 652 source files exist.
+`configs/uncorrected_v401.example.json` is locked to exactly 10 mesh tasks:
+one original, uncorrected CHARM 4.0.1 segmentation and one new mesh for each
+member of the canonical repeatability cohort defined by
+`ti_current_repair/repeatability_v2/config.py`. It is not a population-meshing
+campaign and cannot expand to every row in the source inventory.
+
+The configured source is the live-audited 652-row cleanup preflight manifest
+because that inventory records the original uncorrected `source_map`,
+`source_sha256`, and `source_bytes` before correction. The explicit
+`required_subject_ids` allowlist selects only the canonical ten. The workflow
+never reads the corrected-map column or corrected NIfTI files. Preflight fails
+if any canonical subject is absent, duplicated, invalid, or does not match its
+recorded hash and byte count.
+
+Outputs use the new isolated root
+`/mnt/parscratch/users/cop23bi/end_to_end_repeatability/v4.0.1/canonical_10_uncorrected_meshes_v1`.
+Nothing under the cancelled, out-of-scope population root
+`/mnt/parscratch/users/cop23bi/charm_segmentation_uncorrected_meshes_v1` is
+read, reused, overwritten, or deleted by this campaign.
 
 Run these commands from this directory on Stanage after pulling the branch:
 
@@ -48,7 +63,10 @@ python -m charm_mesh_campaign.cli submit --config configs/uncorrected_v401.examp
 ```
 
 The third command is a dry run: it prints the complete `sbatch` command but
-does not submit anything. Inspect the preflight JSON and task manifest first.
+does not submit anything. A valid preflight must report `tasks: 10`,
+`ready: 10`, `blocked: 0`, `selected_subjects: 10`, and `status: ready`; the dry
+run must report `array_elements: 10` and `--array=0-9%10`. Inspect the preflight
+JSON and all ten task-manifest rows first.
 Only the following explicit command submits the full validated scope:
 
 ```bash

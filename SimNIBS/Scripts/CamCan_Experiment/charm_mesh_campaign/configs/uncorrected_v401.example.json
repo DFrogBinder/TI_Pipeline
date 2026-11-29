@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "campaign_id": "uncorrected-charm-v401-meshes",
+  "campaign_id": "repeatability-10-uncorrected-charm-v401",
   "input": {
     "manifest": "/mnt/parscratch/users/cop23bi/charm_segmentations_corrected_v4_csf7_open3_lcc_no_blood/campaign/cleanup_manifest.tsv",
     "delimiter": "tab",
@@ -14,10 +14,22 @@
       "status": "status"
     },
     "segmentation_version": "4.0.1",
-    "excluded_task_keys": []
+    "excluded_task_keys": [],
+    "required_subject_ids": [
+      "sub-CC110174",
+      "sub-CC121144",
+      "sub-CC310407",
+      "sub-CC320616",
+      "sub-CC420071",
+      "sub-CC410432",
+      "sub-CC510415",
+      "sub-CC520127",
+      "sub-CC610631",
+      "sub-CC720941"
+    ]
   },
   "output": {
-    "root": "/mnt/parscratch/users/cop23bi/charm_segmentation_uncorrected_meshes_v1",
+    "root": "/mnt/parscratch/users/cop23bi/end_to_end_repeatability/v4.0.1/canonical_10_uncorrected_meshes_v1",
     "task_manifest": "campaign/task_manifest.tsv",
     "preflight_summary": "campaign/preflight.json",
     "mesh_template": "subjects/{subject_id}/{realization_id}/anat/m2m_{subject_id}/{subject_id}.msh",
@@ -36,12 +48,12 @@
     "required_tissue_tags": []
   },
   "execution": {
-    "expected_tasks": 652,
+    "expected_tasks": 10,
     "partition": "sheffield",
     "cpus_per_task": 8,
     "memory": "32G",
     "time_limit": "08:00:00",
-    "max_concurrent": 50,
+    "max_concurrent": 10,
     "workers_per_array_task": 1,
     "local_staging": false,
     "max_retries": 2

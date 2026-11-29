@@ -32,6 +32,13 @@ def _ready_scope(config: CampaignConfig) -> int:
         task.status != "ready" or task.config_sha256 != config.sha256 for task in tasks
     ):
         raise ValueError("task manifest contains blocked or stale rows")
+    required_subjects = config.input.required_subject_ids
+    if required_subjects:
+        observed_subjects = {task.subject_id for task in tasks}
+        if observed_subjects != set(required_subjects):
+            raise ValueError(
+                "task manifest subject cohort differs from configured required subjects"
+            )
     return len(tasks)
 
 
@@ -45,6 +52,7 @@ def build_sbatch_command(
         )
     execution = config.execution
     array_elements = math.ceil(ready_tasks / execution.workers_per_array_task)
+    array_concurrency = min(execution.max_concurrent, array_elements)
     threads = execution.cpus_per_task // execution.workers_per_array_task
     log_dir = config.output.root / "logs"
     exports = {
@@ -70,7 +78,7 @@ def build_sbatch_command(
         f"--cpus-per-task={execution.cpus_per_task}",
         f"--mem={execution.memory}",
         f"--time={execution.time_limit}",
-        f"--array=0-{array_elements - 1}%{execution.max_concurrent}",
+        f"--array=0-{array_elements - 1}%{array_concurrency}",
         f"--output={log_dir}/charm-mesh-%A_%a.out",
         f"--export={export_arg}",
         str(WORKER),

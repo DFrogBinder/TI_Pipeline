@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import string
 from dataclasses import asdict, dataclass
 from pathlib import Path, PurePosixPath
@@ -15,6 +16,7 @@ SUPPORTED_BACKENDS = {"direct_charm_create_mesh"}
 SUPPORTED_SIMNIBS_VERSIONS = {"4.0.1", "4.6"}
 SUPPORTED_SETTINGS_POLICIES = {"installation_charm_ini", "explicit_file"}
 TEMPLATE_FIELDS = {"subject_id", "realization_id", "task_key", "task_id"}
+IDENTIFIER_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 
 @dataclass(frozen=True)
@@ -35,6 +37,7 @@ class InputConfig:
     columns: InputColumns
     segmentation_version: str
     excluded_task_keys: tuple[str, ...]
+    required_subject_ids: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -102,9 +105,14 @@ def _object(value: object, context: str) -> Mapping[str, Any]:
 
 
 def _exact_fields(
-    value: Mapping[str, Any], required: set[str], context: str
+    value: Mapping[str, Any],
+    required: set[str],
+    context: str,
+    *,
+    optional: set[str] | None = None,
 ) -> None:
-    unknown = sorted(set(value) - required)
+    allowed = required | (optional or set())
+    unknown = sorted(set(value) - allowed)
     missing = sorted(required - set(value))
     if unknown:
         raise ValueError(f"{context} has unknown field(s): {', '.join(unknown)}")
@@ -169,6 +177,11 @@ def _normalized_payload(config: CampaignConfig) -> dict[str, object]:
     payload = asdict(config)
     payload.pop("source_path", None)
     payload.pop("sha256", None)
+    if not payload["input"]["required_subject_ids"]:
+        # Preserve hashes for pre-existing campaign files that predate this
+        # optional scope guard. An empty allowlist retains the legacy meaning:
+        # every otherwise-valid inventory row is eligible.
+        payload["input"].pop("required_subject_ids")
 
     def convert(value: object) -> object:
         if isinstance(value, Path):
@@ -220,6 +233,7 @@ def load_campaign_config(path: str | Path) -> CampaignConfig:
             "excluded_task_keys",
         },
         "input",
+        optional={"required_subject_ids"},
     )
     columns_raw = _object(input_raw["columns"], "input.columns")
     column_fields = {
@@ -247,6 +261,16 @@ def load_campaign_config(path: str | Path) -> CampaignConfig:
         isinstance(item, str) and item for item in exclusions
     ):
         raise ValueError("input.excluded_task_keys must be a list of non-empty strings")
+    required_subjects = input_raw.get("required_subject_ids", [])
+    if not isinstance(required_subjects, list) or not all(
+        isinstance(item, str) and IDENTIFIER_PATTERN.fullmatch(item)
+        for item in required_subjects
+    ):
+        raise ValueError(
+            "input.required_subject_ids must be a list of safe, non-empty identifiers"
+        )
+    if len(required_subjects) != len(set(required_subjects)):
+        raise ValueError("input.required_subject_ids must not contain duplicates")
     delimiter = _text(input_raw["delimiter"], "input.delimiter")
     if delimiter not in {"tab", "comma"}:
         raise ValueError("input.delimiter must be 'tab' or 'comma'")
@@ -260,6 +284,7 @@ def load_campaign_config(path: str | Path) -> CampaignConfig:
         columns=columns,
         segmentation_version=segmentation_version,
         excluded_task_keys=tuple(exclusions),
+        required_subject_ids=tuple(required_subjects),
     )
 
     output_raw = _object(top["output"], "output")

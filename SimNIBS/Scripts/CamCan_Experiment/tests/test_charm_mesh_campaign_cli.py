@@ -4,6 +4,8 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = ROOT / "charm_mesh_campaign"
@@ -46,7 +48,7 @@ def test_submission_command_uses_explicit_config_resources_and_packing(tmp_path)
     command = build_sbatch_command(config, ready_tasks=3)
     rendered = " ".join(command)
 
-    assert "--array=0-1%50" in command
+    assert "--array=0-1%2" in command
     assert "--partition=sheffield" in command
     assert "--cpus-per-task=8" in command
     assert "--mem=32G" in command
@@ -75,6 +77,37 @@ def test_submit_is_dry_run_by_default(tmp_path, monkeypatch):
     assert payload["submitted"] is False
     assert payload["tasks"] == 3
     assert payload["array_elements"] == 3
+
+
+def test_submission_gate_rejects_task_manifest_from_wrong_subject_cohort(
+    tmp_path, monkeypatch
+):
+    from charm_mesh_campaign import submit_mesh_campaign as submission
+
+    config = fake_config(tmp_path, workers=1)
+    config.input = SimpleNamespace(
+        required_subject_ids=("sub-CC000001", "sub-CC000002")
+    )
+    config.output.preflight_summary.parent.mkdir(parents=True)
+    config.output.preflight_summary.write_text(
+        json.dumps({"status": "ready", "config_sha256": config.sha256}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        submission,
+        "read_task_manifest",
+        lambda path: [
+            SimpleNamespace(
+                subject_id=subject,
+                status="ready",
+                config_sha256=config.sha256,
+            )
+            for subject in ("sub-CC000001", "sub-CC999999", "sub-CC000003")
+        ],
+    )
+
+    with pytest.raises(ValueError, match="subject cohort"):
+        submission._ready_scope(config)
 
 
 def test_explicit_submit_parses_job_id_and_writes_receipt(tmp_path, monkeypatch):

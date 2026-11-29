@@ -170,8 +170,7 @@ def build_task_manifest(config: CampaignConfig) -> dict[str, object]:
             + ", ".join(missing_columns)
         )
 
-    prepared: list[tuple[dict[str, str], str, str, str]] = []
-    all_keys: set[str] = set()
+    discovered: list[tuple[dict[str, str], str, str, str]] = []
     for row in source_rows:
         subject = _identifier(row[columns.subject_id].strip(), "subject_id")
         realization = (
@@ -180,10 +179,37 @@ def build_task_manifest(config: CampaignConfig) -> dict[str, object]:
             else "seg_001"
         )
         key = task_key(subject, realization)
+        discovered.append((row, subject, realization, key))
+
+    required_subjects = config.input.required_subject_ids
+    if required_subjects:
+        discovered_subjects = {item[1] for item in discovered}
+        missing_subjects = [
+            subject for subject in required_subjects if subject not in discovered_subjects
+        ]
+        if missing_subjects:
+            raise ValueError(
+                "required subject ID(s) absent from input manifest: "
+                + ", ".join(missing_subjects)
+            )
+        by_subject: dict[
+            str, list[tuple[dict[str, str], str, str, str]]
+        ] = {}
+        for item in discovered:
+            by_subject.setdefault(item[1], []).append(item)
+        prepared = [
+            item
+            for subject in required_subjects
+            for item in by_subject.get(subject, [])
+        ]
+    else:
+        prepared = discovered
+
+    all_keys: set[str] = set()
+    for _, _, _, key in prepared:
         if key in all_keys:
             raise ValueError(f"duplicate task_key in input manifest: {key}")
         all_keys.add(key)
-        prepared.append((row, subject, realization, key))
 
     exclusions = set(config.input.excluded_task_keys)
     absent_exclusions = sorted(exclusions - all_keys)
@@ -193,6 +219,13 @@ def build_task_manifest(config: CampaignConfig) -> dict[str, object]:
             + ", ".join(absent_exclusions)
         )
     prepared = [item for item in prepared if item[3] not in exclusions]
+    selected_subjects = {item[1] for item in prepared}
+    if required_subjects and selected_subjects != set(required_subjects):
+        removed = sorted(set(required_subjects) - selected_subjects)
+        raise ValueError(
+            "excluded task key(s) remove required subject ID(s): "
+            + ", ".join(removed)
+        )
 
     tasks: list[TaskRecord] = []
     mesh_outputs: set[Path] = set()
@@ -290,6 +323,8 @@ def build_task_manifest(config: CampaignConfig) -> dict[str, object]:
         "config_sha256": config.sha256,
         "input_manifest": str(manifest_path),
         "input_rows": len(source_rows),
+        "required_subject_ids": list(required_subjects),
+        "selected_subjects": len(selected_subjects),
         "excluded_task_keys": sorted(exclusions),
         "tasks": len(tasks),
         "tasks_expected": config.execution.expected_tasks,

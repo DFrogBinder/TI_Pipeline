@@ -197,6 +197,77 @@ def test_explicit_exclusion_is_recorded_and_applied_before_expected_count(tmp_pa
     ]
 
 
+def test_required_subject_allowlist_selects_exact_cohort_in_declared_order(tmp_path):
+    from charm_mesh_campaign.config import load_campaign_config
+    from charm_mesh_campaign.tasks import build_task_manifest, read_task_manifest
+
+    rows = [
+        map_row(tmp_path, "sub-CC000003", "seg_001", b"three"),
+        map_row(tmp_path, "sub-CC000001", "seg_001", b"one"),
+        map_row(tmp_path, "sub-CC000002", "seg_001", b"two"),
+    ]
+    config = make_config(tmp_path, rows, expected_tasks=2)
+    payload = json.loads(config.source_path.read_text())
+    payload["input"]["required_subject_ids"] = [
+        "sub-CC000002",
+        "sub-CC000001",
+    ]
+    config.source_path.write_text(json.dumps(payload), encoding="utf-8")
+    config = load_campaign_config(config.source_path)
+
+    summary = build_task_manifest(config)
+    tasks = read_task_manifest(config.output.task_manifest)
+
+    assert summary["status"] == "ready"
+    assert summary["input_rows"] == 3
+    assert summary["required_subject_ids"] == [
+        "sub-CC000002",
+        "sub-CC000001",
+    ]
+    assert summary["selected_subjects"] == 2
+    assert [task.subject_id for task in tasks] == [
+        "sub-CC000002",
+        "sub-CC000001",
+    ]
+
+
+def test_required_subject_allowlist_fails_closed_when_subject_is_missing(tmp_path):
+    from charm_mesh_campaign.config import load_campaign_config
+    from charm_mesh_campaign.tasks import build_task_manifest
+
+    row = map_row(tmp_path, "sub-CC000001", "seg_001", b"one")
+    config = make_config(tmp_path, [row], expected_tasks=2)
+    payload = json.loads(config.source_path.read_text())
+    payload["input"]["required_subject_ids"] = [
+        "sub-CC000001",
+        "sub-CC000002",
+    ]
+    config.source_path.write_text(json.dumps(payload), encoding="utf-8")
+    config = load_campaign_config(config.source_path)
+
+    with pytest.raises(ValueError, match="required subject.*sub-CC000002"):
+        build_task_manifest(config)
+
+
+def test_required_subject_allowlist_rejects_multiple_rows_for_one_subject(tmp_path):
+    from charm_mesh_campaign.config import load_campaign_config
+    from charm_mesh_campaign.tasks import build_task_manifest
+
+    rows = [
+        map_row(tmp_path, "sub-CC000001", "seg_001", b"one"),
+        map_row(tmp_path, "sub-CC000001", "seg_002", b"two"),
+    ]
+    config = make_config(tmp_path, rows, expected_tasks=1)
+    payload = json.loads(config.source_path.read_text())
+    payload["input"]["required_subject_ids"] = ["sub-CC000001"]
+    payload["input"]["columns"]["realization_id"] = None
+    config.source_path.write_text(json.dumps(payload), encoding="utf-8")
+    config = load_campaign_config(config.source_path)
+
+    with pytest.raises(ValueError, match="duplicate task_key"):
+        build_task_manifest(config)
+
+
 @pytest.mark.parametrize("collision", ["identity", "output"])
 def test_rejects_duplicate_identity_or_rendered_output(tmp_path, collision):
     from charm_mesh_campaign.tasks import build_task_manifest

@@ -1,0 +1,83 @@
+{
+  "schema_version": 1,
+  "campaign_id": "canonical-10-uncorrected-charm-v401-propagation",
+  "subjects": [
+    "sub-CC110174",
+    "sub-CC121144",
+    "sub-CC310407",
+    "sub-CC320616",
+    "sub-CC420071",
+    "sub-CC410432",
+    "sub-CC510415",
+    "sub-CC520127",
+    "sub-CC610631",
+    "sub-CC720941"
+  ],
+  "targets": [
+    {
+      "name": "left_hippocampus",
+      "montage_preset": "left-hippocampus"
+    },
+    {
+      "name": "right_m1",
+      "montage_preset": "right-m1"
+    }
+  ],
+  "input": {
+    "mesh_campaign_root": "/mnt/parscratch/users/cop23bi/end_to_end_repeatability/v4.0.1/canonical_10_uncorrected_meshes_v1",
+    "mesh_task_manifest": "/mnt/parscratch/users/cop23bi/end_to_end_repeatability/v4.0.1/canonical_10_uncorrected_meshes_v1/campaign/task_manifest.tsv",
+    "mesh_preflight_summary": "/mnt/parscratch/users/cop23bi/end_to_end_repeatability/v4.0.1/canonical_10_uncorrected_meshes_v1/campaign/preflight.json",
+    "mesh_realization_id": "seg_001",
+    "atlas_template": "/mnt/parscratch/users/cop23bi/ZIPs/atlases/{subject_id}.nii.gz",
+    "eeg_cap_template": "/mnt/parscratch/users/cop23bi/final_132_repeatability_combined_dataset_v1/data/simnibs4/left_hippocampus/{subject_id}_repeatability/remesh/repeats/repeat_001/{subject_id}/anat/m2m_{subject_id}/eeg_positions/EEG10-10_UI_Jurak_2007.csv",
+    "historical_collection_root": "/mnt/parscratch/users/cop23bi/final_132_repeatability_historical_component_analysis_v1",
+    "targets_csv": "/users/cop23bi/Repos/TI_Pipeline/SimNIBS/Scripts/utils/targets.csv"
+  },
+  "output": {
+    "root": "/mnt/parscratch/users/cop23bi/end_to_end_repeatability/v4.0.1/canonical_10_uncorrected_propagation_v1",
+    "task_manifest": "campaign/task_manifest.tsv",
+    "preflight_summary": "campaign/preflight.json"
+  },
+  "software": {
+    "expected_version": "4.0.1",
+    "module": "SimNIBS/4.0.1-foss-2023a",
+    "python": "python"
+  },
+  "conductivity_by_name": {
+    "WM": 0.126,
+    "GM": 0.276,
+    "CSF": 1.65,
+    "Skull": 0.01,
+    "Scalp": 0.465,
+    "Eye": 0.5,
+    "Muscle": 0.16,
+    "Saline": 1.4
+  },
+  "conductivity_aliases": {
+    "WM": ["WM"],
+    "GM": ["GM"],
+    "CSF": ["CSF"],
+    "Skull": ["Skull", "Bone"],
+    "Scalp": ["Scalp"],
+    "Eye": ["Eye", "Eye_balls"],
+    "Muscle": ["Muscle"],
+    "Saline": ["Saline"]
+  },
+  "execution": {
+    "expected_meshes": 10,
+    "expected_simulations": 20,
+    "partition": "sheffield",
+    "cpus_per_task": 8,
+    "memory": "32G",
+    "time_limit": "08:00:00",
+    "max_concurrent": 10
+  },
+  "analysis": {
+    "historical_version": "simnibs4",
+    "historical_condition": "remesh",
+    "historical_repeats": 40,
+    "metric": "roi_median_v_per_m",
+    "bootstrap_draws": 10000,
+    "bootstrap_seed": 20261129
+  }
+}

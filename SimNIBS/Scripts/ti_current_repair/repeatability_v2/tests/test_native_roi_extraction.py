@@ -12,6 +12,7 @@ from ti_current_repair.repeatability_v2.extraction import (
 )
 from ti_current_repair.repeatability_v2.mesh_io import load_native_element_field
 from ti_current_repair.repeatability_v2.native_pipeline import (
+    _geometry_contract,
     map_ti_target_mask_to_pair1,
     parcel_mask_from_atlas,
     under_anode_name,
@@ -216,6 +217,16 @@ def test_target_mask_mapping_verifies_shared_biological_geometry(
         map_ti_target_mask_to_pair1(
             ti=ti, pair1=shifted, ti_target_mask=np.asarray([True, False])
         )
+
+
+def test_geometry_contract_accepts_explicit_propagation_geometry() -> None:
+    manifest = {
+        "condition": "uncorrected_segmentation_mesh",
+        "component_geometry_paths": {"1": "/tmp/pair1.msh", "2": "/tmp/pair2.msh"},
+    }
+    contract, paths = _geometry_contract(manifest)
+    assert contract is manifest
+    assert paths == {"1": "/tmp/pair1.msh", "2": "/tmp/pair2.msh"}
 
 
 def test_extract_rejects_float32_or_geometry_mismatch(tmp_path: Path) -> None:

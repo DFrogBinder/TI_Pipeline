@@ -239,7 +239,12 @@ class SimNIBS326Adapter(SimNIBS46Adapter):
 
 
 class SimNIBS46RemeshAdapter(SimNIBS46Adapter):
-    """Place each montage pair independently, then solve its augmented mesh."""
+    """Place each SimNIBS 4.x montage pair, then solve its augmented mesh.
+
+    The historical class name is retained for backward compatibility. Its
+    default runtime remains 4.6.0; propagation campaigns may bind another
+    explicit SimNIBS 4.x version after preflight verifies the environment.
+    """
 
     def __init__(
         self,
@@ -251,6 +256,10 @@ class SimNIBS46RemeshAdapter(SimNIBS46Adapter):
         sim_struct_module: Any = None,
         eeg_cap_path: Path | None = None,
         n_workers: int = 8,
+        simnibs_version: str = "4.6.0",
+        conductivity_overrides_by_name: dict[str, float] | None = None,
+        conductivity_aliases: dict[str, tuple[str, ...]] | None = None,
+        require_all_conductivity_overrides: bool = False,
     ) -> None:
         super().__init__(fem_module=fem_module, mesh_io_module=mesh_io_module)
         if sim_struct_module is None:
@@ -261,7 +270,49 @@ class SimNIBS46RemeshAdapter(SimNIBS46Adapter):
         self.stimulation = stimulation
         self.head_builder = head_builder
         self.n_workers = int(n_workers)
+        if self.n_workers < 1:
+            raise ValueError("n_workers must be positive")
+        version = str(simnibs_version).strip()
+        if not version.startswith("4."):
+            raise ValueError("SimNIBS4 remesh adapter requires a 4.x runtime")
+        self.version = version
         self.eeg_cap_path = eeg_cap_path
+        self.conductivity_overrides_by_name = {
+            str(name): float(value)
+            for name, value in (conductivity_overrides_by_name or {}).items()
+        }
+        folded_names = [name.casefold() for name in self.conductivity_overrides_by_name]
+        if len(folded_names) != len(set(folded_names)):
+            raise ValueError("conductivity override names differ only by case")
+        if any(value <= 0 for value in self.conductivity_overrides_by_name.values()):
+            raise ValueError("conductivity overrides must be positive")
+        raw_aliases = conductivity_aliases or {
+            name: (name,) for name in self.conductivity_overrides_by_name
+        }
+        if set(raw_aliases) != set(self.conductivity_overrides_by_name):
+            raise ValueError(
+                "conductivity alias keys must match conductivity override names"
+            )
+        self.conductivity_aliases: dict[str, tuple[str, ...]] = {}
+        claimed_aliases: dict[str, str] = {}
+        for configured_name, values in raw_aliases.items():
+            aliases = tuple(str(value).strip() for value in values)
+            if not aliases or any(not value for value in aliases):
+                raise ValueError("conductivity aliases must be non-empty")
+            if len({value.casefold() for value in aliases}) != len(aliases):
+                raise ValueError("conductivity aliases contain duplicates")
+            for alias in aliases:
+                folded = alias.casefold()
+                owner = claimed_aliases.get(folded)
+                if owner is not None and owner != configured_name:
+                    raise ValueError(
+                        f"conductivity alias {alias!r} is shared by multiple overrides"
+                    )
+                claimed_aliases[folded] = configured_name
+            self.conductivity_aliases[configured_name] = aliases
+        self.require_all_conductivity_overrides = bool(
+            require_all_conductivity_overrides
+        )
         self._metadata_by_pair: dict[int, dict[str, object]] = {}
         self._pair_by_geometry: dict[str, int] = {}
 
@@ -301,9 +352,31 @@ class SimNIBS46RemeshAdapter(SimNIBS46Adapter):
                 )
             tdcs.eeg_cap = str(self.eeg_cap_path)
         tdcs.currents = [float(montage.current_a), -float(montage.current_a)]
+        matched_overrides: set[str] = set()
+        runtime_aliases = {
+            alias.casefold(): configured
+            for configured, aliases in self.conductivity_aliases.items()
+            for alias in aliases
+        }
+        runtime_names_by_configured = {
+            configured: [] for configured in self.conductivity_overrides_by_name
+        }
         for conductivity in tdcs.cond:
-            if getattr(conductivity, "name", None) == "electrode":
+            raw_name = getattr(conductivity, "name", None)
+            name = str(raw_name) if raw_name is not None else ""
+            configured_name = runtime_aliases.get(name.casefold())
+            if configured_name is not None:
+                conductivity.value = self.conductivity_overrides_by_name[configured_name]
+                matched_overrides.add(configured_name)
+                runtime_names_by_configured[configured_name].append(name)
+            elif name.casefold() == "electrode":
                 conductivity.value = float(self.stimulation.electrode_conductivity)
+        missing_overrides = set(self.conductivity_overrides_by_name) - matched_overrides
+        if self.require_all_conductivity_overrides and missing_overrides:
+            raise ValueError(
+                "SimNIBS runtime lacks configured conductivity name(s): "
+                + ", ".join(sorted(missing_overrides))
+            )
         for channel, centre in ((1, montage.anode), (2, montage.cathode)):
             electrode = tdcs.add_electrode()
             electrode.channelnr = channel
@@ -350,6 +423,16 @@ class SimNIBS46RemeshAdapter(SimNIBS46Adapter):
             "solver_options": getattr(tdcs, "solver_options", None),
             "n_workers": self.n_workers,
             "placement_seed": None,
+            "conductivity_overrides_by_name": dict(
+                self.conductivity_overrides_by_name
+            ),
+            "conductivity_aliases": {
+                key: list(value) for key, value in self.conductivity_aliases.items()
+            },
+            "conductivity_runtime_names_by_configured_name": (
+                runtime_names_by_configured
+            ),
+            "missing_conductivity_overrides": sorted(missing_overrides),
         }
         self._metadata_by_pair[pair] = metadata
         self._pair_by_geometry[str(output.resolve())] = pair

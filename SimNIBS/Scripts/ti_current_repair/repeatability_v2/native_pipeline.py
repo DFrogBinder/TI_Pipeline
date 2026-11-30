@@ -86,11 +86,13 @@ def parcel_mask_from_atlas(
 
 
 def _geometry_contract(manifest: dict) -> tuple[dict, dict[str, str]]:
-    if manifest["condition"] == "remesh":
+    if "component_geometry_paths" in manifest:
         return manifest, {
             str(key): str(value)
             for key, value in manifest["component_geometry_paths"].items()
         }
+    if "cache_manifest" not in manifest:
+        raise ValueError("Simulation manifest lacks component or cached geometry")
     cache = json.loads(Path(manifest["cache_manifest"]).read_text(encoding="utf-8"))
     if cache.get("status") != "ready":
         raise ValueError("Fixed simulation points to a non-ready geometry cache")
@@ -177,7 +179,12 @@ def extract_task_manifest(
             "source_remesh_repeat": manifest.get(
                 "source_remesh_repeat", manifest["repeat"]
             ),
-            "electrode_placement_invoked": manifest["condition"] == "remesh",
+            "electrode_placement_invoked": bool(
+                manifest.get(
+                    "electrode_placement_invoked",
+                    manifest["condition"] == "remesh",
+                )
+            ),
         }
         for pair in (1, 2)
     ]

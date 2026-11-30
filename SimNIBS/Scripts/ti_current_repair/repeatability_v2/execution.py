@@ -31,6 +31,27 @@ class SimulationTask:
 
 
 @dataclass(frozen=True)
+class ExistingHeadTask:
+    """One complete TI result from a prevalidated, segmentation-specific mesh."""
+
+    subject: str
+    target: str
+    condition: str
+    repeat: int
+    repeat_tag: str
+
+    def __post_init__(self) -> None:
+        if self.target not in {"left_hippocampus", "right_m1"}:
+            raise ValueError(f"Unsupported target: {self.target}")
+        if not self.condition.strip():
+            raise ValueError("condition must be non-empty")
+        if self.repeat < 1:
+            raise ValueError("repeat must be positive")
+        if not self.repeat_tag.strip():
+            raise ValueError("repeat_tag must be non-empty")
+
+
+@dataclass(frozen=True)
 class SourceInputs:
     corrected_segmentation: Path
     atlas: Path
@@ -234,6 +255,270 @@ def run_remesh_task(
         "nifti_role": "not_generated_authoritative_stage",
         "outputs": [
             {"path": str(path), "size_bytes": path.stat().st_size, "sha256": _sha256(path)}
+            for path in outputs
+        ],
+    }
+    _write_json(manifest_path, manifest)
+    return {**manifest, "manifest_path": str(manifest_path)}
+
+
+def run_existing_head_task(
+    *,
+    task: ExistingHeadTask,
+    head_mesh: Path,
+    expected_mesh_sha256: str,
+    source_inputs: Mapping[Path, str],
+    task_root: Path,
+    adapter: ExecutionAdapter,
+    expected_version: str,
+    input_provenance: Mapping[str, object],
+) -> dict[str, object]:
+    """Place both electrode pairs and solve once on an existing head mesh.
+
+    The source mesh and all auxiliary inputs are verified before the output
+    directory is created. No head-building method is invoked in this path.
+    """
+
+    if adapter.version != expected_version:
+        raise ValueError(
+            f"Expected SimNIBS {expected_version} adapter, observed {adapter.version}"
+        )
+    if not head_mesh.is_file() or head_mesh.is_symlink():
+        raise FileNotFoundError(f"Missing or unsafe source head mesh: {head_mesh}")
+    observed_mesh_sha256 = _sha256(head_mesh)
+    if observed_mesh_sha256 != expected_mesh_sha256:
+        raise ValueError(
+            "source head mesh hash mismatch: "
+            f"{observed_mesh_sha256} != {expected_mesh_sha256}"
+        )
+    observed_sources: dict[str, str] = {}
+    for path, expected in source_inputs.items():
+        if not path.is_file() or path.is_symlink():
+            raise FileNotFoundError(f"Missing or unsafe propagation source: {path}")
+        observed = _sha256(path)
+        if observed != expected:
+            raise ValueError(f"Propagation source hash mismatch for {path}")
+        observed_sources[str(path.resolve())] = observed
+
+    manifest_path = task_root / "task_manifest.json"
+    existing = _validate_existing_manifest(manifest_path)
+    if existing is not None:
+        expected_identity = {
+            "subject": task.subject,
+            "target": task.target,
+            "condition": task.condition,
+            "repeat": task.repeat,
+            "repeat_tag": task.repeat_tag,
+        }
+        outputs = existing.get("outputs")
+        if (
+            any(existing.get(key) != value for key, value in expected_identity.items())
+            or not isinstance(outputs, list)
+            or len(outputs) != 5
+            or any(
+                not Path(str(record.get("path", ""))).resolve().is_relative_to(
+                    task_root.resolve()
+                )
+                for record in outputs
+                if isinstance(record, dict)
+            )
+            or any(not isinstance(record, dict) for record in outputs)
+            or existing.get("source_head_mesh_sha256") != expected_mesh_sha256
+            or existing.get("source_hashes") != observed_sources
+            or existing.get("input_provenance") != dict(input_provenance)
+            or existing.get("simnibs_version") != expected_version
+        ):
+            raise ValueError(
+                f"Existing propagation manifest provenance differs: {manifest_path}"
+            )
+        return {**existing, "resumed_valid_output": True}
+    if task_root.is_symlink():
+        raise RuntimeError(f"Propagation task root cannot be a symlink: {task_root}")
+    if task_root.exists():
+        unexpected = [child for child in task_root.iterdir() if child.name != "attempts"]
+        if unexpected:
+            raise RuntimeError(
+                "Refusing to overwrite unexpected incomplete propagation output: "
+                + ", ".join(str(path) for path in unexpected)
+            )
+    task_root.mkdir(parents=True, exist_ok=True)
+    attempts_root = task_root / "attempts"
+    if attempts_root.is_symlink():
+        raise RuntimeError(
+            f"Propagation attempts root cannot be a symlink: {attempts_root}"
+        )
+    attempts_root.mkdir(exist_ok=True)
+    existing_attempts: list[int] = []
+    for child in attempts_root.iterdir():
+        prefix = "attempt_"
+        suffix = child.name.removeprefix(prefix)
+        if (
+            child.is_symlink()
+            or not child.is_dir()
+            or not child.name.startswith(prefix)
+            or not suffix.isdigit()
+        ):
+            raise RuntimeError(f"Unexpected propagation attempt entry: {child}")
+        existing_attempts.append(int(suffix))
+    attempt = max(existing_attempts, default=0) + 1
+    attempt_root = attempts_root / f"attempt_{attempt:03d}"
+    attempt_root.mkdir()
+    events: list[dict[str, object]] = [
+        {
+            "operation": "source_head_mesh_verified",
+            "path": str(head_mesh.resolve()),
+            "sha256": observed_mesh_sha256,
+        }
+    ]
+    geometry_paths: dict[str, str] = {}
+    geometry_hashes: dict[str, str] = {}
+    currents: dict[str, object] = {}
+    surface_tags: dict[str, object] = {}
+    electrode_names: dict[str, object] = {}
+    conductivity_by_tag: dict[str, object] | None = None
+    conductivity_overrides_by_name: dict[str, object] | None = None
+    conductivity_aliases: dict[str, object] | None = None
+    conductivity_runtime_names: dict[str, object] | None = None
+    missing_conductivity_overrides: list[object] | None = None
+    solver_options: object = None
+    n_workers: int | None = None
+    component_paths: dict[str, Path] = {}
+    for pair in (1, 2):
+        geometry = adapter.construct_electrode_geometry(
+            head_mesh,
+            pair=pair,
+            target=task.target,
+            output=attempt_root / f"pair{pair}_geometry.msh",
+            seed=None,
+        )
+        geometry_paths[str(pair)] = str(geometry)
+        geometry_hashes[str(pair)] = adapter.geometry_sha256(geometry)
+        metadata = adapter.geometry_metadata(pair)
+        if int(metadata.get("pair", -1)) != pair:
+            raise ValueError(f"Adapter returned mismatched metadata for pair {pair}")
+        currents[str(pair)] = metadata["currents_a"]
+        surface_tags[str(pair)] = metadata["electrode_surface_tags"]
+        electrode_names[str(pair)] = metadata["electrode_names"]
+        current_conductivity = {
+            str(key): value
+            for key, value in dict(metadata["conductivity_by_tag"]).items()
+        }
+        if conductivity_by_tag is None:
+            conductivity_by_tag = current_conductivity
+        elif conductivity_by_tag != current_conductivity:
+            raise ValueError("Pair-specific conductivity provenance differs")
+        current_overrides = {
+            str(key): value
+            for key, value in dict(
+                metadata.get("conductivity_overrides_by_name", {})
+            ).items()
+        }
+        if conductivity_overrides_by_name is None:
+            conductivity_overrides_by_name = current_overrides
+        elif conductivity_overrides_by_name != current_overrides:
+            raise ValueError("Pair-specific conductivity overrides differ")
+        current_aliases = {
+            str(key): value
+            for key, value in dict(metadata.get("conductivity_aliases", {})).items()
+        }
+        if conductivity_aliases is None:
+            conductivity_aliases = current_aliases
+        elif conductivity_aliases != current_aliases:
+            raise ValueError("Pair-specific conductivity aliases differ")
+        current_runtime_names = {
+            str(key): value
+            for key, value in dict(
+                metadata.get(
+                    "conductivity_runtime_names_by_configured_name", {}
+                )
+            ).items()
+        }
+        if conductivity_runtime_names is None:
+            conductivity_runtime_names = current_runtime_names
+        elif conductivity_runtime_names != current_runtime_names:
+            raise ValueError("Pair-specific conductivity runtime matches differ")
+        current_missing = list(metadata.get("missing_conductivity_overrides", []))
+        if missing_conductivity_overrides is None:
+            missing_conductivity_overrides = current_missing
+        elif missing_conductivity_overrides != current_missing:
+            raise ValueError("Pair-specific missing conductivity overrides differ")
+        if solver_options is None:
+            solver_options = metadata.get("solver_options")
+        elif solver_options != metadata.get("solver_options"):
+            raise ValueError("Pair-specific solver options differ")
+        current_workers = int(metadata.get("n_workers", 1))
+        if n_workers is None:
+            n_workers = current_workers
+        elif n_workers != current_workers:
+            raise ValueError("Pair-specific worker counts differ")
+        events.append(
+            {
+                "operation": "electrode_geometry_constructed",
+                "pair": pair,
+                "seed": None,
+                "path": str(geometry),
+                "geometry_sha256": geometry_hashes[str(pair)],
+            }
+        )
+        component = adapter.solve_component(
+            geometry, attempt_root / f"pair{pair}_field.msh"
+        )
+        component_paths[str(pair)] = component
+        events.append(
+            {"operation": "component_solved", "pair": pair, "path": str(component)}
+        )
+    ti_path = adapter.combine_ti(
+        component_paths["1"], component_paths["2"], attempt_root / "TI.msh"
+    )
+    events.append({"operation": "ti_combined", "path": str(ti_path)})
+    outputs = [
+        *map(Path, geometry_paths.values()),
+        *component_paths.values(),
+        ti_path,
+    ]
+    manifest: dict[str, object] = {
+        "schema_version": 2,
+        "status": "complete",
+        "simnibs_version": adapter.version,
+        "subject": task.subject,
+        "target": task.target,
+        "condition": task.condition,
+        "repeat": task.repeat,
+        "repeat_tag": task.repeat_tag,
+        "attempt": attempt,
+        "attempt_root": str(attempt_root),
+        "source_head_mesh_path": str(head_mesh.resolve()),
+        "source_head_mesh_sha256": observed_mesh_sha256,
+        "source_hashes": observed_sources,
+        "input_provenance": dict(input_provenance),
+        "stimulation": input_provenance.get("stimulation"),
+        "head_mesh_policy": "reuse_prevalidated_segmentation_specific_mesh",
+        "electrode_mesh_policy": "rebuild_unseeded_once_per_pair",
+        "electrode_placement_invoked": True,
+        "component_geometry_paths": geometry_paths,
+        "geometry_sha256": geometry_hashes,
+        "currents_a": currents,
+        "conductivity_by_tag": conductivity_by_tag,
+        "conductivity_overrides_by_name": conductivity_overrides_by_name,
+        "conductivity_aliases": conductivity_aliases,
+        "conductivity_runtime_names_by_configured_name": conductivity_runtime_names,
+        "missing_conductivity_overrides": missing_conductivity_overrides,
+        "electrode_surface_tags": surface_tags,
+        "electrode_names": electrode_names,
+        "solver_options": solver_options,
+        "n_workers": n_workers,
+        "component_field_paths": {
+            key: str(value) for key, value in component_paths.items()
+        },
+        "ti_msh_path": str(ti_path),
+        "events": events,
+        "nifti_role": "not_generated_authoritative_stage",
+        "outputs": [
+            {
+                "path": str(path),
+                "size_bytes": path.stat().st_size,
+                "sha256": _sha256(path),
+            }
             for path in outputs
         ],
     }

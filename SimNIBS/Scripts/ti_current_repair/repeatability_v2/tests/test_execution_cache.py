@@ -14,8 +14,10 @@ from ti_current_repair.repeatability_v2.cache import (
     select_representative_repeat,
 )
 from ti_current_repair.repeatability_v2.execution import (
+    ExistingHeadTask,
     SimulationTask,
     SourceInputs,
+    run_existing_head_task,
     run_fixed_task,
     run_remesh_task,
 )
@@ -128,6 +130,144 @@ def test_remesh_rebuilds_head_and_both_electrode_geometries_unseeded(
     }
     assert manifest["electrode_names"]["1"] == ["F8", "P7"]
     assert {path: _sha(path) for path in inputs.paths} == before
+
+
+def test_existing_head_task_reuses_source_mesh_and_records_provenance(
+    tmp_path: Path,
+) -> None:
+    mesh = _write(tmp_path / "source" / "head.msh", "source-head")
+    atlas = _write(tmp_path / "source" / "atlas.nii.gz", "atlas")
+    cap = _write(tmp_path / "source" / "cap.csv", "cap")
+    before = {path: _sha(path) for path in (mesh, atlas, cap)}
+    adapter = FakeAdapter()
+    adapter.version = "4.0.1"
+    task = ExistingHeadTask(
+        subject="sub-CC110174",
+        target="left_hippocampus",
+        condition="uncorrected_segmentation_mesh",
+        repeat=1,
+        repeat_tag="seg_001",
+    )
+
+    manifest = run_existing_head_task(
+        task=task,
+        head_mesh=mesh,
+        expected_mesh_sha256=before[mesh],
+        source_inputs={atlas: before[atlas], cap: before[cap]},
+        task_root=tmp_path / "output" / "task",
+        adapter=adapter,
+        expected_version="4.0.1",
+        input_provenance={"eeg_cap_path": str(cap), "atlas_path": str(atlas)},
+    )
+
+    assert manifest["status"] == "complete"
+    assert manifest["head_mesh_policy"] == "reuse_prevalidated_segmentation_specific_mesh"
+    assert manifest["electrode_mesh_policy"] == "rebuild_unseeded_once_per_pair"
+    assert manifest["source_head_mesh_path"] == str(mesh.resolve())
+    assert manifest["source_head_mesh_sha256"] == before[mesh]
+    assert manifest["simnibs_version"] == "4.0.1"
+    assert [event["operation"] for event in manifest["events"]] == [
+        "source_head_mesh_verified",
+        "electrode_geometry_constructed",
+        "component_solved",
+        "electrode_geometry_constructed",
+        "component_solved",
+        "ti_combined",
+    ]
+    assert {path: _sha(path) for path in (mesh, atlas, cap)} == before
+    assert not (tmp_path / "output" / "task" / "head.msh").exists()
+
+    resumed = run_existing_head_task(
+        task=task,
+        head_mesh=mesh,
+        expected_mesh_sha256=before[mesh],
+        source_inputs={atlas: before[atlas], cap: before[cap]},
+        task_root=tmp_path / "output" / "task",
+        adapter=adapter,
+        expected_version="4.0.1",
+        input_provenance={"eeg_cap_path": str(cap), "atlas_path": str(atlas)},
+    )
+    assert resumed["resumed_valid_output"] is True
+
+
+def test_existing_head_task_rejects_stale_source_before_creating_output(
+    tmp_path: Path,
+) -> None:
+    mesh = _write(tmp_path / "source" / "head.msh", "source-head")
+    expected = _sha(mesh)
+    mesh.write_text("changed", encoding="utf-8")
+    adapter = FakeAdapter()
+    adapter.version = "4.0.1"
+    task_root = tmp_path / "output" / "task"
+    with pytest.raises(ValueError, match="head mesh hash mismatch"):
+        run_existing_head_task(
+            task=ExistingHeadTask(
+                subject="sub-CC110174",
+                target="right_m1",
+                condition="uncorrected_segmentation_mesh",
+                repeat=1,
+                repeat_tag="seg_001",
+            ),
+            head_mesh=mesh,
+            expected_mesh_sha256=expected,
+            source_inputs={},
+            task_root=task_root,
+            adapter=adapter,
+            expected_version="4.0.1",
+            input_provenance={},
+        )
+    assert not task_root.exists()
+
+
+def test_existing_head_task_preserves_failed_attempt_and_retries_safely(
+    tmp_path: Path,
+) -> None:
+    mesh = _write(tmp_path / "source" / "head.msh", "source-head")
+    adapter = FakeAdapter()
+    adapter.version = "4.0.1"
+    original_combine = adapter.combine_ti
+    attempts = 0
+
+    def fail_once(pair1: Path, pair2: Path, output: Path) -> Path:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError("injected solver failure")
+        return original_combine(pair1, pair2, output)
+
+    adapter.combine_ti = fail_once
+    task_root = tmp_path / "output" / "task"
+    kwargs = {
+        "task": ExistingHeadTask(
+            subject="sub-CC110174",
+            target="right_m1",
+            condition="uncorrected_segmentation_mesh",
+            repeat=1,
+            repeat_tag="seg_001",
+        ),
+        "head_mesh": mesh,
+        "expected_mesh_sha256": _sha(mesh),
+        "source_inputs": {},
+        "task_root": task_root,
+        "adapter": adapter,
+        "expected_version": "4.0.1",
+        "input_provenance": {},
+    }
+
+    with pytest.raises(RuntimeError, match="injected solver failure"):
+        run_existing_head_task(**kwargs)
+    assert not (task_root / "task_manifest.json").exists()
+    assert (task_root / "attempts/attempt_001/pair1_field.msh").is_file()
+
+    manifest = run_existing_head_task(**kwargs)
+    assert manifest["status"] == "complete"
+    assert manifest["attempt"] == 2
+    assert (task_root / "attempts/attempt_001").is_dir()
+    assert (task_root / "attempts/attempt_002/TI.msh").is_file()
+    assert all(
+        Path(record["path"]).is_relative_to(task_root / "attempts/attempt_002")
+        for record in manifest["outputs"]
+    )
 
 
 def test_median_repeat_selection_uses_nearest_value_then_lowest_repeat() -> None:
@@ -499,3 +639,106 @@ def test_corrected_charm_builder_replaces_label_map_before_meshing(
     assert output.read_text(encoding="utf-8") == "head-mesh"
     assert len(observed_at_mesh) == 1
     assert np.array_equal(observed_at_mesh[0], corrected_values)
+
+
+def test_remesh_adapter_accepts_explicit_runtime_and_conductivity_overrides(
+    tmp_path: Path,
+) -> None:
+    class Mesh:
+        class Elm:
+            tag1 = np.asarray([2], dtype=np.int64)
+
+        elm = Elm()
+
+    class ElementData:
+        def __init__(self, value):
+            self.value = np.asarray(value, dtype=np.float64)
+
+    class MeshIO:
+        @staticmethod
+        def read_msh(path: str):
+            return Mesh()
+
+        @staticmethod
+        def write_msh(mesh, path: str) -> None:
+            _write(Path(path), "mesh")
+
+    class TDCSList:
+        def __init__(self):
+            self.mesh = None
+            self.currents = []
+            self.solver_options = None
+            self.cond = [
+                SimpleNamespace(name="Bone", value=0.0),
+                SimpleNamespace(name="Eye_balls", value=0.0),
+                SimpleNamespace(name="Saline", value=0.0),
+            ]
+            self.electrode = []
+
+        def add_electrode(self):
+            electrode = SimpleNamespace()
+            self.electrode.append(electrode)
+            return electrode
+
+        def _prepare(self):
+            return None
+
+        def _place_electrodes(self):
+            assert self.cond[0].value == pytest.approx(0.01)
+            assert self.cond[1].value == pytest.approx(0.5)
+            assert self.cond[2].value == pytest.approx(1.4)
+            return self.mesh, [2101, 2102]
+
+        def cond2elmdata(self, mesh):
+            return ElementData([0.276])
+
+    stimulation = SimpleNamespace(
+        pair1=SimpleNamespace(anode="F8", cathode="P8", current_a=0.002),
+        pair2=SimpleNamespace(anode="T7", cathode="P7", current_a=0.0015),
+        electrode_conductivity=1.4,
+        electrode_shape="ellipse",
+        electrode_radius_mm=10.0,
+        electrode_thickness_mm=2.0,
+    )
+    cap = _write(tmp_path / "cap.csv", "cap")
+    adapter = SimNIBS46RemeshAdapter(
+        stimulation=stimulation,
+        head_builder=lambda *_: (_ for _ in ()).throw(AssertionError("not called")),
+        fem_module=SimpleNamespace(),
+        mesh_io_module=MeshIO,
+        sim_struct_module=SimpleNamespace(TDCSLIST=TDCSList),
+        eeg_cap_path=cap,
+        simnibs_version="4.0.1",
+        conductivity_overrides_by_name={
+            "Skull": 0.01,
+            "Eye": 0.5,
+            "Saline": 1.4,
+        },
+        conductivity_aliases={
+            "Skull": ("Skull", "Bone"),
+            "Eye": ("Eye", "Eye_balls"),
+            "Saline": ("Saline",),
+        },
+        require_all_conductivity_overrides=True,
+    )
+    assert adapter.version == "4.0.1"
+    head = _write(tmp_path / "head.msh", "head")
+    adapter.construct_electrode_geometry(
+        head,
+        pair=1,
+        target="left_hippocampus",
+        output=tmp_path / "pair1.msh",
+        seed=None,
+    )
+    metadata = adapter.geometry_metadata(1)
+    assert metadata["conductivity_overrides_by_name"] == {
+        "Skull": 0.01,
+        "Eye": 0.5,
+        "Saline": 1.4,
+    }
+    assert metadata["conductivity_runtime_names_by_configured_name"] == {
+        "Skull": ["Bone"],
+        "Eye": ["Eye_balls"],
+        "Saline": ["Saline"],
+    }
+    assert metadata["missing_conductivity_overrides"] == []

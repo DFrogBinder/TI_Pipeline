@@ -21,6 +21,7 @@ from .precision import require_float64
 
 
 HEAD_VOLUME_TAGS = np.arange(1, 100, dtype=np.int64)
+BRAIN_VOLUME_TAGS = np.asarray([1, 2, 3], dtype=np.int64)
 
 
 def _run_command(command: list[str], cwd: Path) -> None:
@@ -205,13 +206,34 @@ class SimNIBS46Adapter:
     def combine_ti(self, pair1: Path, pair2: Path, output: Path) -> Path:
         first = self.mesh_io.read_msh(str(pair1)).crop_mesh(tags=HEAD_VOLUME_TAGS)
         second = self.mesh_io.read_msh(str(pair2)).crop_mesh(tags=HEAD_VOLUME_TAGS)
-        if not np.array_equal(first.nodes.node_coord, second.nodes.node_coord):
-            raise ValueError("Pair head-volume node geometry differs after electrode removal")
         for label in ("elm_type", "node_number_list", "tag1", "tag2"):
             if not np.array_equal(getattr(first.elm, label), getattr(second.elm, label)):
                 raise ValueError(
                     f"Pair head-volume element geometry differs after electrode removal: {label}"
                 )
+        first_nodes = np.asarray(first.nodes.node_coord)
+        second_nodes = np.asarray(second.nodes.node_coord)
+        if first_nodes.shape != second_nodes.shape:
+            raise ValueError(
+                "Pair head-volume node counts differ after electrode removal"
+            )
+        brain_tetrahedra = (np.asarray(first.elm.elm_type) == 4) & np.isin(
+            np.asarray(first.elm.tag1), BRAIN_VOLUME_TAGS
+        )
+        if not np.any(brain_tetrahedra):
+            raise ValueError("Pair head-volume meshes contain no brain tetrahedra")
+        brain_nodes = np.unique(
+            np.asarray(first.elm.node_number_list)[brain_tetrahedra, :4]
+        )
+        if np.any(brain_nodes < 1) or np.any(brain_nodes > len(first_nodes)):
+            raise ValueError("Pair head-volume meshes contain invalid brain connectivity")
+        brain_indices = brain_nodes - 1
+        if not np.array_equal(
+            first_nodes[brain_indices], second_nodes[brain_indices]
+        ):
+            raise ValueError(
+                "Pair brain-volume node geometry differs after electrode removal"
+            )
         e1 = require_float64(first.field["E"].value, "pair-1 E field")
         e2 = require_float64(second.field["E"].value, "pair-2 E field")
         if e1.shape != e2.shape or e1.ndim != 2 or e1.shape[1] != 3:

@@ -1,9 +1,7 @@
 from __future__ import annotations
 
 import hashlib
-import json
 from pathlib import Path
-import shutil
 from types import SimpleNamespace
 
 import numpy as np
@@ -395,30 +393,26 @@ def test_simnibs46_adapter_calls_existing_mesh_fem_tdcs_contract(tmp_path: Path)
     }
 
 
-def test_simnibs46_adapter_combines_only_aligned_head_tetrahedra(
+def test_simnibs46_adapter_combines_when_only_nonbrain_nodes_move(
     tmp_path: Path,
 ) -> None:
     crop_tags: list[tuple[int, ...]] = []
 
-    class Nodes:
-        node_coord = np.asarray(
-            [[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1]],
-            dtype=np.float64,
-        )
-
     class Elements:
-        elm_type = np.asarray([4], dtype=np.int64)
-        node_number_list = np.asarray([[1, 2, 3, 4]], dtype=np.int64)
-        tag1 = np.asarray([2], dtype=np.int64)
-        tag2 = np.asarray([2], dtype=np.int64)
+        elm_type = np.asarray([4, 4], dtype=np.int64)
+        node_number_list = np.asarray(
+            [[1, 2, 3, 4], [2, 3, 4, 5]], dtype=np.int64
+        )
+        tag1 = np.asarray([2, 5], dtype=np.int64)
+        tag2 = np.asarray([2, 5], dtype=np.int64)
 
     class Data:
         def __init__(self, values: np.ndarray) -> None:
             self.value = values
 
     class HeadMesh:
-        def __init__(self, values: np.ndarray) -> None:
-            self.nodes = Nodes()
+        def __init__(self, nodes: np.ndarray, values: np.ndarray) -> None:
+            self.nodes = SimpleNamespace(node_coord=nodes)
             self.elm = Elements()
             self.field = {"E": Data(values)}
             self.elmdata = [self.field["E"]]
@@ -435,11 +429,23 @@ def test_simnibs46_adapter_combines_only_aligned_head_tetrahedra(
             crop_tags.append(tuple(int(value) for value in tags))
             return self.head
 
+    first_nodes = np.asarray(
+        [[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1], [1, 1, 1]],
+        dtype=np.float64,
+    )
+    second_nodes = first_nodes.copy()
+    second_nodes[4] = [1.25, 1.0, 1.0]
     first = AugmentedMesh(
-        HeadMesh(np.asarray([[1.0, 0.0, 0.0]], dtype=np.float64))
+        HeadMesh(
+            first_nodes,
+            np.asarray([[1.0, 0.0, 0.0], [2.0, 0.0, 0.0]], dtype=np.float64),
+        )
     )
     second = AugmentedMesh(
-        HeadMesh(np.asarray([[0.0, 2.0, 0.0]], dtype=np.float64))
+        HeadMesh(
+            second_nodes,
+            np.asarray([[0.0, 2.0, 0.0], [0.0, 3.0, 0.0]], dtype=np.float64),
+        )
     )
 
     class MeshIO:
@@ -469,7 +475,58 @@ def test_simnibs46_adapter_combines_only_aligned_head_tetrahedra(
     assert output.is_file()
     assert len(crop_tags) == 2
     assert 2 in crop_tags[0] and 100 not in crop_tags[0]
-    assert MeshIO.written.field["TImax"].value == pytest.approx([np.sqrt(5.0)])
+    assert MeshIO.written.field["TImax"].value == pytest.approx(
+        [np.sqrt(5.0), np.sqrt(13.0)]
+    )
+
+
+def test_simnibs46_adapter_rejects_misaligned_brain_nodes(tmp_path: Path) -> None:
+    class Elements:
+        elm_type = np.asarray([4], dtype=np.int64)
+        node_number_list = np.asarray([[1, 2, 3, 4]], dtype=np.int64)
+        tag1 = np.asarray([2], dtype=np.int64)
+        tag2 = np.asarray([2], dtype=np.int64)
+
+    class Data:
+        value = np.asarray([[1.0, 0.0, 0.0]], dtype=np.float64)
+
+    class HeadMesh:
+        def __init__(self, nodes: np.ndarray) -> None:
+            self.nodes = SimpleNamespace(node_coord=nodes)
+            self.elm = Elements()
+            self.field = {"E": Data()}
+
+    class AugmentedMesh:
+        def __init__(self, nodes: np.ndarray) -> None:
+            self.head = HeadMesh(nodes)
+
+        def crop_mesh(self, *, tags):
+            return self.head
+
+    first_nodes = np.asarray(
+        [[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1]], dtype=np.float64
+    )
+    second_nodes = first_nodes.copy()
+    second_nodes[0] = [0.1, 0.0, 0.0]
+    first = AugmentedMesh(first_nodes)
+    second = AugmentedMesh(second_nodes)
+
+    class MeshIO:
+        @staticmethod
+        def read_msh(path: str):
+            return first if path.endswith("pair1.msh") else second
+
+    adapter = SimNIBS46Adapter(
+        fem_module=SimpleNamespace(),
+        mesh_io_module=MeshIO,
+        ti_function=lambda e1, e2: np.linalg.norm(e1 + e2, axis=1),
+    )
+    with pytest.raises(ValueError, match="brain-volume node geometry"):
+        adapter.combine_ti(
+            _write(tmp_path / "pair1.msh", "pair1"),
+            _write(tmp_path / "pair2.msh", "pair2"),
+            tmp_path / "TI.msh",
+        )
 
 
 def test_remesh_adapter_serializes_tetra_conductivity_not_mixed_surface_values(

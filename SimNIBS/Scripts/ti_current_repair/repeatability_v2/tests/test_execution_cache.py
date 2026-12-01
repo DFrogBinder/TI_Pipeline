@@ -472,17 +472,23 @@ def test_simnibs46_adapter_combines_only_aligned_head_tetrahedra(
     assert MeshIO.written.field["TImax"].value == pytest.approx([np.sqrt(5.0)])
 
 
-def test_remesh_adapter_places_each_pair_once_then_solves_existing_geometry(
+def test_remesh_adapter_serializes_tetra_conductivity_not_mixed_surface_values(
     tmp_path: Path,
 ) -> None:
     placements: list[tuple[str, str]] = []
 
     class Elements:
-        tag1 = np.asarray([2, 100, 1005, 1006], dtype=np.int64)
+        tag1 = np.asarray([2, 100, 1005, 1005, 1006], dtype=np.int64)
         tag2 = tag1.copy()
-        elm_type = np.asarray([4, 4, 2, 2], dtype=np.int64)
+        elm_type = np.asarray([4, 4, 2, 2, 2], dtype=np.int64)
         node_number_list = np.asarray(
-            [[1, 2, 3, 4], [2, 3, 4, 5], [1, 2, 3, -1], [2, 3, 4, -1]],
+            [
+                [1, 2, 3, 4],
+                [2, 3, 4, 5],
+                [1, 2, 3, -1],
+                [2, 3, 4, -1],
+                [1, 3, 4, -1],
+            ],
             dtype=np.int64,
         )
 
@@ -539,7 +545,7 @@ def test_remesh_adapter_places_each_pair_once_then_solves_existing_geometry(
 
         def cond2elmdata(self, mesh):
             return ElementData(
-                np.asarray([0.275, 1.4, 0.0, 0.0], dtype=np.float64),
+                np.asarray([0.275, 1.4, 0.126, 0.465, 0.0], dtype=np.float64),
                 name="conductivity",
                 mesh=mesh,
             )
@@ -647,6 +653,7 @@ def test_remesh_adapter_accepts_explicit_runtime_and_conductivity_overrides(
     class Mesh:
         class Elm:
             tag1 = np.asarray([2], dtype=np.int64)
+            elm_type = np.asarray([4], dtype=np.int64)
 
         elm = Elm()
 

@@ -400,11 +400,21 @@ class SimNIBS46RemeshAdapter(SimNIBS46Adapter):
             conductivity.value, "placed-mesh conductivity"
         )
         element_tags = np.asarray(placed_mesh.elm.tag1, dtype=np.int64)
-        if conductivity_values.shape != element_tags.shape:
+        element_types = np.asarray(placed_mesh.elm.elm_type, dtype=np.int64)
+        if (
+            conductivity_values.shape != element_tags.shape
+            or element_types.shape != element_tags.shape
+        ):
             raise ValueError("Placed-mesh conductivity does not cover every element")
+        tetrahedra = element_types == 4
+        if not np.any(tetrahedra):
+            raise ValueError("Placed mesh contains no tetrahedra")
         conductivity_by_tag: dict[str, float] = {}
-        for tag in np.unique(element_tags):
-            values = conductivity_values[element_tags == tag]
+        # SimNIBS projects adjacent volume values onto surface triangles, so a
+        # surface tag can legitimately contain several conductivity values.
+        # The FEM conductivity contract and this tag map are volume-only.
+        for tag in np.unique(element_tags[tetrahedra]):
+            values = conductivity_values[tetrahedra & (element_tags == tag)]
             unique = np.unique(values)
             if len(unique) != 1:
                 raise ValueError(f"Conductivity varies within element tag {int(tag)}")

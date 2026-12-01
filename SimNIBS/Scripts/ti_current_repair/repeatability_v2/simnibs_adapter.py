@@ -206,7 +206,7 @@ class SimNIBS46Adapter:
     def combine_ti(self, pair1: Path, pair2: Path, output: Path) -> Path:
         first = self.mesh_io.read_msh(str(pair1)).crop_mesh(tags=HEAD_VOLUME_TAGS)
         second = self.mesh_io.read_msh(str(pair2)).crop_mesh(tags=HEAD_VOLUME_TAGS)
-        for label in ("elm_type", "node_number_list", "tag1", "tag2"):
+        for label in ("elm_type", "tag1", "tag2"):
             if not np.array_equal(getattr(first.elm, label), getattr(second.elm, label)):
                 raise ValueError(
                     f"Pair head-volume element geometry differs after electrode removal: {label}"
@@ -222,9 +222,19 @@ class SimNIBS46Adapter:
         )
         if not np.any(brain_tetrahedra):
             raise ValueError("Pair head-volume meshes contain no brain tetrahedra")
-        brain_nodes = np.unique(
-            np.asarray(first.elm.node_number_list)[brain_tetrahedra, :4]
-        )
+        first_connectivity = np.asarray(first.elm.node_number_list)
+        second_connectivity = np.asarray(second.elm.node_number_list)
+        first_brain_connectivity = first_connectivity[brain_tetrahedra, :4]
+        second_brain_connectivity = second_connectivity[brain_tetrahedra, :4]
+        # Pair-specific electrode placement can locally remesh scalp tetrahedra.
+        # The TI outcomes analysed here are brain fields, so require exact
+        # connectivity and coordinates for WM, GM and CSF tetrahedra while
+        # retaining global element-type and tissue-tag row correspondence.
+        if not np.array_equal(first_brain_connectivity, second_brain_connectivity):
+            raise ValueError(
+                "Pair brain-volume element connectivity differs after electrode removal"
+            )
+        brain_nodes = np.unique(first_brain_connectivity)
         if np.any(brain_nodes < 1) or np.any(brain_nodes > len(first_nodes)):
             raise ValueError("Pair head-volume meshes contain invalid brain connectivity")
         brain_indices = brain_nodes - 1

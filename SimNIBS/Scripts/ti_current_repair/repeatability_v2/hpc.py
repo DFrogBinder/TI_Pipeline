@@ -28,6 +28,10 @@ def _simulation_task(target: str, condition: str, index: int) -> dict[str, objec
 
 
 def task_for_stage(stage: str, index: int) -> dict[str, object]:
+    if stage == "subject_scaffold_preparation":
+        if index < 0 or index >= len(CANONICAL_SUBJECTS):
+            raise IndexError(f"Scaffold task index outside 0..9: {index}")
+        return {"subject_index": index}
     if stage in SIMULATION_STAGE:
         target, condition = SIMULATION_STAGE[stage]
         return _simulation_task(target, condition, index)
@@ -45,9 +49,7 @@ def task_for_stage(stage: str, index: int) -> dict[str, object]:
         if index < 0 or index >= 800:
             raise IndexError(f"Extraction task index outside 0..799: {index}")
         condition = (
-            "remesh"
-            if stage == "remesh_native_extraction_validation"
-            else "fixed_mesh"
+            "remesh" if stage == "remesh_native_extraction_validation" else "fixed_mesh"
         )
         target = "left_hippocampus" if index < 400 else "right_m1"
         return _simulation_task(target, condition, index % 400)
@@ -62,6 +64,10 @@ def task_for_stage(stage: str, index: int) -> dict[str, object]:
             ("fixed_mesh", "right_m1"),
         )[block]
         return _simulation_task(target, condition, local)
+    if stage == "final_campaign_validation":
+        if index != 0:
+            raise IndexError(f"Final-validation task index must be 0: {index}")
+        return {}
     raise ValueError(f"Unknown v2 production stage: {stage}")
 
 
@@ -82,10 +88,7 @@ def build_sbatch_command(
         f"--mem={stage.memory_gb}G",
         f"--time={stage.walltime}",
         f"--job-name=repv2-{stage.name}",
-        (
-            "--export=ALL,"
-            f"V2_STAGE={stage.name},V2_PROFILE={profile}"
-        ),
+        ("--export=ALL," f"V2_STAGE={stage.name},V2_PROFILE={profile}"),
     ]
     if dependency_job_ids:
         if any(not value.isdigit() for value in dependency_job_ids):
@@ -93,4 +96,3 @@ def build_sbatch_command(
         command.append("--dependency=afterok:" + ":".join(dependency_job_ids))
     command.append(str(worker_script))
     return command
-

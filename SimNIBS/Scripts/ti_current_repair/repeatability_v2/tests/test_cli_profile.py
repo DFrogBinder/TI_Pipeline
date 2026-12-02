@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import json
+import hashlib
 from pathlib import Path
 
 import pytest
 
 from ti_current_repair.repeatability_v2.cli import main
+from ti_current_repair.repeatability_v2.campaign import current_code_commit
 from ti_current_repair.repeatability_v2.profile import (
     OperationalProfile,
     verify_profile_source_inputs,
@@ -23,12 +25,8 @@ def _profile(tmp_path: Path) -> dict[str, object]:
         subject_root.mkdir(parents=True, exist_ok=True)
         (subject_root / "T1.nii.gz").write_text("t1", encoding="utf-8")
         (subject_root / "T2.nii.gz").write_text("t2", encoding="utf-8")
-        (subject_root / "seg.nii.gz").write_text(
-            f"seg-{subject}", encoding="utf-8"
-        )
-        (subject_root / "atlas.nii.gz").write_text(
-            f"atlas-{subject}", encoding="utf-8"
-        )
+        (subject_root / "seg.nii.gz").write_text(f"seg-{subject}", encoding="utf-8")
+        (subject_root / "atlas.nii.gz").write_text(f"atlas-{subject}", encoding="utf-8")
     return {
         "schema_version": 2,
         "study_config": config,
@@ -45,6 +43,13 @@ def _profile(tmp_path: Path) -> dict[str, object]:
                 "t2": str(tmp_path / subject / "T2.nii.gz"),
                 "corrected_segmentation": str(tmp_path / subject / "seg.nii.gz"),
                 "atlas": str(tmp_path / subject / "atlas.nii.gz"),
+            }
+            for subject in config["subjects"]
+        },
+        "source_image_sha256": {
+            subject: {
+                "t1": hashlib.sha256(b"t1").hexdigest(),
+                "t2": hashlib.sha256(b"t2").hexdigest(),
             }
             for subject in config["subjects"]
         },
@@ -94,7 +99,13 @@ def test_profile_source_verification_hashes_inputs_instead_of_trusting_a_flag(
     profile = OperationalProfile.from_mapping(_profile(tmp_path))
     result = verify_profile_source_inputs(profile)
     assert result["status"] == "verified"
-    assert result["hashed_inputs"] == 21
+    assert result["hashed_inputs"] == 41
+
+    t1 = profile.subject_inputs[profile.study_config.subjects[0]].t1
+    t1.write_text("tampered", encoding="utf-8")
+    with pytest.raises(ValueError, match="t1 hash mismatch"):
+        verify_profile_source_inputs(profile)
+    t1.write_text("t1", encoding="utf-8")
 
     profile.subject_inputs[profile.study_config.subjects[0]].atlas.write_text(
         "tampered", encoding="utf-8"
@@ -112,6 +123,12 @@ def test_cli_preflight_and_release_gate_are_read_only(
     evidence_path.write_text(
         json.dumps(
             {
+                "status": "ready",
+                "operational_profile": str(profile_path.resolve()),
+                "operational_profile_sha256": hashlib.sha256(
+                    profile_path.read_bytes()
+                ).hexdigest(),
+                "code_commit": current_code_commit(),
                 "simnibs_version": "4.6.0",
                 "simnibs_module": "SimNIBS/4.6.0",
                 "scientific_python_ready": True,
@@ -127,20 +144,39 @@ def test_cli_preflight_and_release_gate_are_read_only(
     )
     output_root = tmp_path / "v2-production"
 
-    assert main(
-        [
-            "preflight",
-            "--profile",
-            str(profile_path),
-            "--evidence",
-            str(evidence_path),
-            "--output-root",
-            str(output_root),
-        ]
-    ) == 0
+    assert (
+        main(
+            [
+                "preflight",
+                "--profile",
+                str(profile_path),
+                "--evidence",
+                str(evidence_path),
+                "--output-root",
+                str(output_root),
+            ]
+        )
+        == 0
+    )
     preflight_result = json.loads(capsys.readouterr().out)
-    assert preflight_result["status"] == "ready_for_pilot"
+    assert preflight_result["status"] == "ready_for_production"
     assert not output_root.exists()
+
+    cache_root = tmp_path / "v2-caches"
+    cache_root.mkdir()
+    with pytest.raises(ValueError, match="cache root must be new"):
+        main(
+            [
+                "preflight",
+                "--profile",
+                str(profile_path),
+                "--evidence",
+                str(evidence_path),
+                "--output-root",
+                str(output_root),
+            ]
+        )
+    cache_root.rmdir()
 
     local = tmp_path / "local.json"
     pilot = tmp_path / "pilot.json"
@@ -176,13 +212,16 @@ def test_cli_preflight_and_release_gate_are_read_only(
         ),
         encoding="utf-8",
     )
-    assert main(
-        [
-            "release-gate",
-            "--local-validation",
-            str(local),
-            "--hpc-pilot",
-            str(pilot),
-        ]
-    ) == 0
+    assert (
+        main(
+            [
+                "release-gate",
+                "--local-validation",
+                str(local),
+                "--hpc-pilot",
+                str(pilot),
+            ]
+        )
+        == 0
+    )
     assert json.loads(capsys.readouterr().out)["status"] == "ready_for_production"

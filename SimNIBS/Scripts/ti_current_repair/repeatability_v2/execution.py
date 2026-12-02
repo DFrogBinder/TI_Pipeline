@@ -10,6 +10,10 @@ from pathlib import Path
 from typing import Mapping, Protocol
 
 
+SEGMENTATION_POLICY = "reuse_approved_corrected_maps"
+SEGMENTATION_SOURCE_VERSION = "4.0.1"
+
+
 @dataclass(frozen=True)
 class SimulationTask:
     subject: str
@@ -112,6 +116,40 @@ def _task_root(output_root: Path, task: SimulationTask) -> Path:
     return output_root / task.subject / task.target / task.condition / task.repeat_tag
 
 
+def _new_attempt_root(task_root: Path) -> tuple[int, Path]:
+    if task_root.is_symlink():
+        raise RuntimeError(f"Task root cannot be a symbolic link: {task_root}")
+    if task_root.exists():
+        unexpected = [
+            child for child in task_root.iterdir() if child.name != "attempts"
+        ]
+        if unexpected:
+            raise RuntimeError(
+                "Refusing unexpected incomplete task output: "
+                + ", ".join(str(path) for path in unexpected)
+            )
+    task_root.mkdir(parents=True, exist_ok=True)
+    attempts_root = task_root / "attempts"
+    if attempts_root.is_symlink():
+        raise RuntimeError(f"Attempts root cannot be a symbolic link: {attempts_root}")
+    attempts_root.mkdir(exist_ok=True)
+    observed: list[int] = []
+    for child in attempts_root.iterdir():
+        suffix = child.name.removeprefix("attempt_")
+        if (
+            child.is_symlink()
+            or not child.is_dir()
+            or not child.name.startswith("attempt_")
+            or not suffix.isdigit()
+        ):
+            raise RuntimeError(f"Unexpected task attempt entry: {child}")
+        observed.append(int(suffix))
+    attempt = max(observed, default=0) + 1
+    attempt_root = attempts_root / f"attempt_{attempt:03d}"
+    attempt_root.mkdir()
+    return attempt, attempt_root
+
+
 def _validate_inputs(
     inputs: SourceInputs, expected_hashes: Mapping[Path, str]
 ) -> dict[str, str]:
@@ -133,9 +171,18 @@ def _validate_existing_manifest(path: Path) -> dict | None:
     payload = json.loads(path.read_text(encoding="utf-8"))
     if payload.get("status") != "complete":
         return None
-    for record in payload.get("outputs", []):
-        output = Path(record["path"])
-        if not output.is_file() or _sha256(output) != record["sha256"]:
+    outputs = payload.get("outputs")
+    if not isinstance(outputs, list) or not outputs:
+        return None
+    for record in outputs:
+        if not isinstance(record, Mapping):
+            return None
+        output = Path(str(record.get("path", "")))
+        if (
+            not output.is_file()
+            or output.is_symlink()
+            or _sha256(output) != record.get("sha256")
+        ):
             return None
     return payload
 
@@ -157,13 +204,32 @@ def run_remesh_task(
     manifest_path = root / "task_manifest.json"
     existing = _validate_existing_manifest(manifest_path)
     if existing is not None:
+        expected_identity = {
+            "simnibs_version": adapter.version,
+            "segmentation_policy": SEGMENTATION_POLICY,
+            "segmentation_source_version": SEGMENTATION_SOURCE_VERSION,
+            "subject": task.subject,
+            "target": task.target,
+            "condition": task.condition,
+            "repeat": task.repeat,
+            "repeat_tag": task.repeat_tag,
+            "source_hashes": source_hashes,
+            "head_mesh_policy": "rebuild_per_repeat",
+            "electrode_mesh_policy": "rebuild_unseeded_per_repeat",
+        }
+        if any(existing.get(key) != value for key, value in expected_identity.items()):
+            raise ValueError(
+                f"Existing remesh manifest provenance differs: {manifest_path}"
+            )
         return {**existing, "resumed_valid_output": True}
-    if root.exists() and any(root.iterdir()):
-        raise RuntimeError(f"Refusing to overwrite incomplete v2 task root: {root}")
-    root.mkdir(parents=True, exist_ok=True)
+    attempt, attempt_root = _new_attempt_root(root)
     events: list[dict[str, object]] = []
-    head = adapter.rebuild_head(inputs.corrected_segmentation, root / "head.msh")
+    head = adapter.rebuild_head(
+        inputs.corrected_segmentation, attempt_root / "head.msh"
+    )
     events.append({"operation": "head_mesh_rebuilt", "path": str(head)})
+    metadata_reader = getattr(adapter, "head_mesh_metadata", None)
+    head_mesh_provenance = metadata_reader() if callable(metadata_reader) else {}
     geometry_paths: dict[str, str] = {}
     geometry_hashes: dict[str, str] = {}
     currents: dict[str, object] = {}
@@ -178,7 +244,7 @@ def run_remesh_task(
             head,
             pair=pair,
             target=task.target,
-            output=root / f"pair{pair}_geometry.msh",
+            output=attempt_root / f"pair{pair}_geometry.msh",
             seed=None,
         )
         geometry_paths[str(pair)] = str(geometry)
@@ -216,28 +282,38 @@ def run_remesh_task(
             }
         )
         component = adapter.solve_component(
-            geometry, root / f"pair{pair}_field.msh"
+            geometry, attempt_root / f"pair{pair}_field.msh"
         )
         component_paths[str(pair)] = component
         events.append(
             {"operation": "component_solved", "pair": pair, "path": str(component)}
         )
     ti_path = adapter.combine_ti(
-        component_paths["1"], component_paths["2"], root / "TI.msh"
+        component_paths["1"], component_paths["2"], attempt_root / "TI.msh"
     )
     events.append({"operation": "ti_combined", "path": str(ti_path)})
-    outputs = [head, *map(Path, geometry_paths.values()), *component_paths.values(), ti_path]
+    outputs = [
+        head,
+        *map(Path, geometry_paths.values()),
+        *component_paths.values(),
+        ti_path,
+    ]
     manifest: dict[str, object] = {
         "schema_version": 2,
         "status": "complete",
         "simnibs_version": adapter.version,
+        "segmentation_policy": SEGMENTATION_POLICY,
+        "segmentation_source_version": SEGMENTATION_SOURCE_VERSION,
         "subject": task.subject,
         "target": task.target,
         "condition": task.condition,
         "repeat": task.repeat,
         "repeat_tag": task.repeat_tag,
+        "attempt": attempt,
+        "attempt_root": str(attempt_root),
         "source_hashes": source_hashes,
         "head_mesh_policy": "rebuild_per_repeat",
+        "head_mesh_provenance": head_mesh_provenance,
         "electrode_mesh_policy": "rebuild_unseeded_per_repeat",
         "component_geometry_paths": geometry_paths,
         "geometry_sha256": geometry_hashes,
@@ -254,7 +330,11 @@ def run_remesh_task(
         "events": events,
         "nifti_role": "not_generated_authoritative_stage",
         "outputs": [
-            {"path": str(path), "size_bytes": path.stat().st_size, "sha256": _sha256(path)}
+            {
+                "path": str(path),
+                "size_bytes": path.stat().st_size,
+                "sha256": _sha256(path),
+            }
             for path in outputs
         ],
     }
@@ -316,9 +396,9 @@ def run_existing_head_task(
             or not isinstance(outputs, list)
             or len(outputs) != 5
             or any(
-                not Path(str(record.get("path", ""))).resolve().is_relative_to(
-                    task_root.resolve()
-                )
+                not Path(str(record.get("path", "")))
+                .resolve()
+                .is_relative_to(task_root.resolve())
                 for record in outputs
                 if isinstance(record, dict)
             )
@@ -335,7 +415,9 @@ def run_existing_head_task(
     if task_root.is_symlink():
         raise RuntimeError(f"Propagation task root cannot be a symlink: {task_root}")
     if task_root.exists():
-        unexpected = [child for child in task_root.iterdir() if child.name != "attempts"]
+        unexpected = [
+            child for child in task_root.iterdir() if child.name != "attempts"
+        ]
         if unexpected:
             raise RuntimeError(
                 "Refusing to overwrite unexpected incomplete propagation output: "
@@ -428,9 +510,7 @@ def run_existing_head_task(
         current_runtime_names = {
             str(key): value
             for key, value in dict(
-                metadata.get(
-                    "conductivity_runtime_names_by_configured_name", {}
-                )
+                metadata.get("conductivity_runtime_names_by_configured_name", {})
             ).items()
         }
         if conductivity_runtime_names is None:
@@ -533,6 +613,8 @@ def run_fixed_task(
     output_root: Path,
     adapter: ExecutionAdapter,
     expected_version: str = "4.6.0",
+    expected_segmentation_policy: str | None = None,
+    expected_segmentation_source_version: str | None = None,
 ) -> dict[str, object]:
     if task.condition != "fixed_mesh":
         raise ValueError("run_fixed_task requires condition='fixed_mesh'")
@@ -543,16 +625,46 @@ def run_fixed_task(
     cache = json.loads(cache_manifest.read_text(encoding="utf-8"))
     if cache.get("status") != "ready":
         raise ValueError(f"Fixed cache is not ready: {cache_manifest}")
+    if (
+        expected_segmentation_policy is not None
+        and cache.get("segmentation_policy") != expected_segmentation_policy
+    ) or (
+        expected_segmentation_source_version is not None
+        and cache.get("segmentation_source_version")
+        != expected_segmentation_source_version
+    ):
+        raise ValueError(
+            f"Fixed cache segmentation provenance differs: {cache_manifest}"
+        )
     if cache.get("subject") != task.subject or cache.get("target") != task.target:
         raise ValueError("Fixed cache does not match the simulation task")
     root = _task_root(output_root, task)
     manifest_path = root / "task_manifest.json"
     existing = _validate_existing_manifest(manifest_path)
     if existing is not None:
+        expected_identity = {
+            "simnibs_version": adapter.version,
+            "subject": task.subject,
+            "target": task.target,
+            "condition": task.condition,
+            "repeat": task.repeat,
+            "repeat_tag": task.repeat_tag,
+            "cache_manifest": str(cache_manifest.resolve()),
+            "source_remesh_repeat": cache["source_repeat"],
+            "electrode_placement_invoked": False,
+        }
+        if expected_segmentation_policy is not None:
+            expected_identity["segmentation_policy"] = expected_segmentation_policy
+        if expected_segmentation_source_version is not None:
+            expected_identity["segmentation_source_version"] = (
+                expected_segmentation_source_version
+            )
+        if any(existing.get(key) != value for key, value in expected_identity.items()):
+            raise ValueError(
+                f"Existing fixed manifest provenance differs: {manifest_path}"
+            )
         return {**existing, "resumed_valid_output": True}
-    if root.exists() and any(root.iterdir()):
-        raise RuntimeError(f"Refusing to overwrite incomplete v2 task root: {root}")
-    root.mkdir(parents=True, exist_ok=True)
+    attempt, attempt_root = _new_attempt_root(root)
     events: list[dict[str, object]] = []
     component_paths: dict[str, Path] = {}
     observed_geometry: dict[str, str] = {}
@@ -575,7 +687,7 @@ def run_fixed_task(
             "n_workers": int(cache.get("n_workers", 8)),
         }
         result = adapter.solve_existing_mesh(
-            geometry, root / f"pair{pair}_field.msh", metadata
+            geometry, attempt_root / f"pair{pair}_field.msh", metadata
         )
         component_paths[key] = result
         events.append(
@@ -587,7 +699,7 @@ def run_fixed_task(
             }
         )
     ti_path = adapter.combine_ti(
-        component_paths["1"], component_paths["2"], root / "TI.msh"
+        component_paths["1"], component_paths["2"], attempt_root / "TI.msh"
     )
     events.append({"operation": "ti_combined", "path": str(ti_path)})
     outputs = [*component_paths.values(), ti_path]
@@ -600,6 +712,8 @@ def run_fixed_task(
         "condition": task.condition,
         "repeat": task.repeat,
         "repeat_tag": task.repeat_tag,
+        "attempt": attempt,
+        "attempt_root": str(attempt_root),
         "cache_manifest": str(cache_manifest.resolve()),
         "source_remesh_repeat": cache["source_repeat"],
         "geometry_sha256": observed_geometry,
@@ -610,10 +724,17 @@ def run_fixed_task(
         "electrode_placement_invoked": False,
         "events": events,
         "outputs": [
-            {"path": str(path), "size_bytes": path.stat().st_size, "sha256": _sha256(path)}
+            {
+                "path": str(path),
+                "size_bytes": path.stat().st_size,
+                "sha256": _sha256(path),
+            }
             for path in outputs
         ],
     }
+    if expected_segmentation_policy is not None:
+        manifest["segmentation_policy"] = expected_segmentation_policy
+    if expected_segmentation_source_version is not None:
+        manifest["segmentation_source_version"] = expected_segmentation_source_version
     _write_json(manifest_path, manifest)
     return {**manifest, "manifest_path": str(manifest_path)}
-

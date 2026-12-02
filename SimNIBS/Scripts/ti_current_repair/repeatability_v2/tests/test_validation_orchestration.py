@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 import pytest
@@ -43,9 +42,7 @@ def _ready_local_receipt() -> dict[str, object]:
 def _ready_hpc_receipt() -> dict[str, object]:
     return {
         **_ready_local_receipt(),
-        "slurm_jobs": [
-            {"job_id": "123456", "state": "COMPLETED", "exit_code": "0:0"}
-        ],
+        "slurm_jobs": [{"job_id": "123456", "state": "COMPLETED", "exit_code": "0:0"}],
         "local_hpc_comparison": {
             "status": "passed",
             "comparison_rows": 12,
@@ -180,6 +177,7 @@ def test_local_pilot_rejects_fixed_electrode_placement() -> None:
 def test_production_stage_plan_enforces_full_scope_dependencies_and_resources() -> None:
     stages = build_production_stage_plan()
     assert [(stage.name, stage.task_count) for stage in stages] == [
+        ("subject_scaffold_preparation", 10),
         ("left_hippocampus_remesh", 400),
         ("right_m1_remesh", 400),
         ("remesh_native_extraction_validation", 800),
@@ -188,9 +186,12 @@ def test_production_stage_plan_enforces_full_scope_dependencies_and_resources() 
         ("right_m1_fixed", 400),
         ("final_native_extraction_geometry_validation", 800),
         ("derived_nifti_qc", 1600),
+        ("final_campaign_validation", 1),
     ]
-    assert stages[3].dependencies == ("remesh_native_extraction_validation",)
-    assert stages[4].dependencies == ("fixed_cache_preparation",)
+    assert stages[1].dependencies == ("subject_scaffold_preparation",)
+    assert stages[2].dependencies == ("subject_scaffold_preparation",)
+    assert stages[4].dependencies == ("remesh_native_extraction_validation",)
+    assert stages[5].dependencies == ("fixed_cache_preparation",)
     simulation_stages = [stage for stage in stages if stage.task_count == 400]
     assert all(
         (stage.cpus, stage.memory_gb, stage.walltime, stage.concurrency)
@@ -199,10 +200,11 @@ def test_production_stage_plan_enforces_full_scope_dependencies_and_resources() 
     )
 
 
-def test_preflight_is_read_only_and_release_requires_both_pilots(tmp_path: Path) -> None:
+def test_preflight_is_read_only_and_releases_the_full_campaign(tmp_path: Path) -> None:
     config = StudyConfigV2.from_mapping(valid_config())
     output = tmp_path / "production-must-not-exist"
     evidence = {
+        "status": "ready",
         "simnibs_version": "4.6.0",
         "simnibs_module": "SimNIBS/4.6.0",
         "scientific_python_ready": True,
@@ -216,14 +218,17 @@ def test_preflight_is_read_only_and_release_requires_both_pilots(tmp_path: Path)
 
     result = preflight(config=config, evidence=evidence, output_root=output)
 
-    assert result["status"] == "ready_for_pilot"
+    assert result["status"] == "ready_for_production"
     assert result["scope"]["simulations"] == 1600
     assert result["scope"]["component_solves"] == 3200
     assert not output.exists()
-    assert production_release_gate(
-        local_validation=_ready_local_receipt(),
-        hpc_pilot=_ready_hpc_receipt(),
-    )["status"] == "ready_for_production"
+    assert (
+        production_release_gate(
+            local_validation=_ready_local_receipt(),
+            hpc_pilot=_ready_hpc_receipt(),
+        )["status"]
+        == "ready_for_production"
+    )
     with pytest.raises(ValueError, match="bound|identity|scope"):
         production_release_gate(
             local_validation={"status": "ready"},

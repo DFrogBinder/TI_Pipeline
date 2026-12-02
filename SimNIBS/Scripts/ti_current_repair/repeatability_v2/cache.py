@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import json
-import math
 import os
 from pathlib import Path
 from typing import Iterable, Mapping
 
 import numpy as np
+
+
+SEGMENTATION_POLICY = "reuse_approved_corrected_maps"
+SEGMENTATION_SOURCE_VERSION = "4.0.1"
 
 
 def select_representative_repeat(
@@ -56,12 +59,46 @@ def prepare_pair_caches(
     subject = str(remesh_manifest["subject"])
     target = str(remesh_manifest["target"])
     source_repeat = int(remesh_manifest["repeat"])
+    if (
+        remesh_manifest.get("segmentation_policy") != SEGMENTATION_POLICY
+        or remesh_manifest.get("segmentation_source_version")
+        != SEGMENTATION_SOURCE_VERSION
+    ):
+        raise ValueError("Remesh manifest lacks the approved segmentation provenance")
     root = cache_root / subject / target
     if root.exists() and any(root.iterdir()):
         manifest_path = root / "cache_manifest.json"
         if manifest_path.is_file():
             existing = json.loads(manifest_path.read_text(encoding="utf-8"))
-            if existing.get("status") == "ready":
+            pair_caches = existing.get("pair_caches")
+            geometry = existing.get("geometry_sha256")
+            valid = (
+                existing.get("schema_version") == 2
+                and existing.get("status") == "ready"
+                and existing.get("segmentation_policy") == SEGMENTATION_POLICY
+                and existing.get("segmentation_source_version")
+                == SEGMENTATION_SOURCE_VERSION
+                and existing.get("subject") == subject
+                and existing.get("target") == target
+                and int(existing.get("source_repeat", -1)) == source_repeat
+                and existing.get("result_fields_removed") is True
+                and existing.get("pair_specific") is True
+                and isinstance(pair_caches, Mapping)
+                and isinstance(geometry, Mapping)
+                and existing.get("source_geometry_sha256") == geometry
+            )
+            if valid:
+                for pair in ("1", "2"):
+                    candidate = Path(str(pair_caches.get(pair, "")))
+                    if (
+                        not candidate.is_file()
+                        or candidate.is_symlink()
+                        or not candidate.resolve().is_relative_to(root.resolve())
+                        or adapter.geometry_sha256(candidate) != geometry.get(pair)
+                    ):
+                        valid = False
+                        break
+            if valid:
                 return {**existing, "manifest_path": str(manifest_path)}
         raise RuntimeError(f"Refusing to overwrite incomplete fixed cache: {root}")
     root.mkdir(parents=True, exist_ok=True)
@@ -86,6 +123,8 @@ def prepare_pair_caches(
     payload: dict[str, object] = {
         "schema_version": 2,
         "status": "ready",
+        "segmentation_policy": SEGMENTATION_POLICY,
+        "segmentation_source_version": SEGMENTATION_SOURCE_VERSION,
         "subject": subject,
         "target": target,
         "source_repeat": source_repeat,
@@ -105,4 +144,3 @@ def prepare_pair_caches(
     _write_json(manifest_path, payload)
     manifest_path.chmod(0o444)
     return {**payload, "manifest_path": str(manifest_path)}
-

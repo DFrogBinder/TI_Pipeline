@@ -38,11 +38,19 @@ preflight. HPC execution remains user-only.
 
 ## Scientific contract
 
-- Production is exactly SimNIBS 4.6.0, the canonical 9+1 cohort, two targets,
-  two conditions, and 40 repeats.
+- Meshing and simulation use SimNIBS 4.6.0 for the canonical 9+1 cohort, two
+  targets, two conditions, and 40 repeats. The approved corrected CHARM label
+  maps originate from SimNIBS 4.0.1, so this is explicitly a mixed-provenance
+  4.6 remeshing/simulation condition, not independent 4.6 segmentation.
 - Native `.msh` `ElementData` stored and analysed as float64 is authoritative.
   NIfTI output is float32 qualitative QC under `_derived_qc` only.
-- Remesh repeats rebuild the corrected-map head and both electrode pairs.
+- A one-per-subject SimNIBS 4.6 CHARM run supplies registration and EEG-cap
+  coordinates only. Its generated segmentation is explicitly
+  non-authoritative. The stage also creates one unsimulated corrected-label
+  mesh for structural QC before the arrays are released.
+- Every remesh repeat calls SimNIBS 4.6 `meshmesh` directly on the approved
+  corrected map with the installation `charm.ini`, then rebuilds both
+  electrode pairs. It does not rerun segmentation.
 - Fixed repeats solve the two immutable, pair-specific electrode-augmented
   caches directly through `fem.tdcs`; electrode placement is unavailable in
   that path.
@@ -56,32 +64,70 @@ preflight. HPC execution remains user-only.
 
 ## Main campaign gates
 
-Create a schema-v2 operational profile containing the canonical
-`StudyConfigV2`, new and mutually isolated output/cache roots, the confirmed
-montage preset names, and all subject paths. The configured hashes are checked
-against the actual corrected segmentations, atlases, and `targets.csv` during
-preflight; T1/T2 inputs must also exist and cannot be symbolic links.
+Build the schema-v2 operational profile from the verified 30-file staging
+manifest. This avoids manually entering subject paths or hashes. The profile
+contains the canonical `StudyConfigV2`, new and mutually isolated output/cache
+roots, confirmed montage presets, and all source identities. Profile creation
+checks the 10 T1 images, 10 T2 images, 10 corrected segmentations, 10 atlases,
+and `targets.csv` directly and refuses symbolic links.
+
+```bash
+python -m ti_current_repair.repeatability_v2 prepare-campaign \
+  --staged-input-root /absolute/path/corrected_v46_input_v1 \
+  --atlas-root /absolute/path/atlases \
+  --targets-csv /absolute/path/targets.csv \
+  --output-root /absolute/new/path/repeatability-v46-native-v1 \
+  --cache-root /absolute/new/path/repeatability-v46-fixed-cache-v1 \
+  --historical-read-only-root /absolute/path/historical-combined-dataset \
+  --simnibs-module SimNIBS/4.6.0-foss-2025b \
+  --profile-output /absolute/path/campaign/operational_profile.json
+```
+
+With the exact module loaded, generate runtime evidence. The required storage
+value is an explicit, audited byte count rather than an implicit default.
+
+```bash
+python -m ti_current_repair.repeatability_v2 probe-runtime \
+  --profile /absolute/path/campaign/operational_profile.json \
+  --evidence-output /absolute/path/campaign/runtime_evidence.json \
+  --required-storage-bytes AUDITED_INTEGER_BYTES
+```
 
 ```bash
 export V2_PROFILE=/absolute/path/repeatability-v2-profile.json
 export V2_EVIDENCE=/absolute/path/preflight-evidence.json
 export V2_OUTPUT_ROOT=/absolute/new/path/repeatability-v2-production
-export SIMNIBS_MODULE=SimNIBS/4.6.0
+export SIMNIBS_MODULE=SimNIBS/4.6.0-foss-2025b
 export EXPECTED_SIMNIBS_VERSION=4.6.0
 
 ti_current_repair/repeatability_v2/hpc/submit.sh preflight
 ```
 
-`submit.sh run` also requires completed `V2_LOCAL_VALIDATION` and
-`V2_HPC_PILOT` receipts, including a passed local-versus-HPC comparison. It
-submits the exact eight-stage, 1,600-simulation graph and permits one automatic
-retry. Preflight itself creates no output root and submits no job.
+The campaign deliberately has no separate four-simulation local-versus-HPC
+pilot. `submit.sh run` requires the exact confirmation token
+`V2_RUN_CONFIRMATION=submit-full-1600`, reruns the read-only production
+preflight, and refuses an existing submission receipt. It submits the exact
+ten-stage graph: 10 subject scaffolds, 800 remesh simulations, remesh
+extraction, 20 fixed-cache preparations, 800 fixed simulations, final
+extraction, 1,600 derived-QC tasks, and one dependent final validator. It
+permits one automatic retry. Failed scaffold and simulation attempts remain in
+append-only `attempts/attempt_NNN` directories; only a complete attempt is
+referenced by the stable manifest. Preflight itself creates no output or cache
+root and submits no job. Every submission and worker process independently
+verifies the loaded module and the imported SimNIBS version before campaign
+work begins.
 
-Both release receipts must name the exact `sub-CC110174` left-hippocampus
-four-simulation scope and share the same campaign SHA-256, operational-profile
-SHA-256, Git commit, and SimNIBS 4.6.0 identity. The HPC receipt must also list
-completed zero-exit Slurm jobs and a finite 12-row comparison within its stated
-tolerance; status-only JSON cannot release production.
+The final validator requires all 1,600 task manifests, 4,800 native outcome
+rows, 3,200 geometry rows, 20 fixed caches, 10 subject scaffolds, and 1,600 QC
+receipts. It verifies
+the exact participant/target/condition/repeat matrix, SimNIBS version, source
+provenance, output size records, and fixed-geometry invariance, then writes
+consolidated native-metric and geometry tables. Large mesh hashes already
+recorded by each task are format-checked but are not recomputed in this final
+I/O-conscious pass.
+
+The archived `release-gate` command remains available only for validating old
+pilot receipts; the production submitter no longer invokes it.
 
 ## Post-campaign entry points
 

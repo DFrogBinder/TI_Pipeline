@@ -59,6 +59,8 @@ class StudyConfigV2:
 
     simnibs_version: str
     simnibs_module: str
+    segmentation_policy: str
+    segmentation_source_version: str
     subjects: tuple[str, ...]
     targets: tuple[str, ...]
     conditions: tuple[str, ...]
@@ -87,6 +89,16 @@ class StudyConfigV2:
         module = str(payload.get("simnibs_module", ""))
         if not module or "4.6" not in module:
             raise ValueError("simnibs_module must identify the SimNIBS 4.6.0 module")
+        segmentation_policy = str(payload.get("segmentation_policy", ""))
+        if segmentation_policy != "reuse_approved_corrected_maps":
+            raise ValueError(
+                "segmentation_policy must be reuse_approved_corrected_maps"
+            )
+        segmentation_source_version = str(
+            payload.get("segmentation_source_version", "")
+        )
+        if segmentation_source_version != "4.0.1":
+            raise ValueError("segmentation_source_version must be 4.0.1")
         subjects = tuple(str(value) for value in payload.get("subjects", ()))
         if subjects != CANONICAL_SUBJECTS:
             raise ValueError(
@@ -119,6 +131,8 @@ class StudyConfigV2:
         return cls(
             simnibs_version=version,
             simnibs_module=module,
+            segmentation_policy=segmentation_policy,
+            segmentation_source_version=segmentation_source_version,
             subjects=subjects,
             targets=targets,
             conditions=conditions,
@@ -151,4 +165,3 @@ class StudyConfigV2:
     @property
     def expected_component_solves(self) -> int:
         return self.expected_simulations * 2
-

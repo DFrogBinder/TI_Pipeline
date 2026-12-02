@@ -15,9 +15,28 @@ if [[ "${EXPECTED_SIMNIBS_VERSION}" != "4.6.0" ]]; then
   echo "Expected SimNIBS 4.6.0, received ${EXPECTED_SIMNIBS_VERSION}" >&2
   exit 2
 fi
+if [[ "${SIMNIBS_MODULE}" != "SimNIBS/4.6.0-foss-2025b" ]]; then
+  echo "Expected module SimNIBS/4.6.0-foss-2025b, received ${SIMNIBS_MODULE}" >&2
+  exit 2
+fi
 
-module purge
-module load "${SIMNIBS_MODULE}"
+if ! module purge; then
+  echo "Unable to purge inherited modules" >&2
+  exit 2
+fi
+if ! module use "${HOME}/modules"; then
+  echo "Unable to add the user module path" >&2
+  exit 2
+fi
+if ! module load "${SIMNIBS_MODULE}"; then
+  echo "Unable to load ${SIMNIBS_MODULE}" >&2
+  exit 2
+fi
+export PYTHONNOUSERSITE=1
+if ! python -c 'import simnibs, sys; sys.exit(0 if str(simnibs.__version__) == "4.6.0" else 2)'; then
+  echo "Worker Python does not resolve to SimNIBS 4.6.0" >&2
+  exit 2
+fi
 
 python -m ti_current_repair.repeatability_v2 run-stage \
   --profile "${V2_PROFILE}" \

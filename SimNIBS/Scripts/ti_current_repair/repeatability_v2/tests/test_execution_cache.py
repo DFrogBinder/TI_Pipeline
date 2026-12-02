@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -21,9 +22,11 @@ from ti_current_repair.repeatability_v2.execution import (
 )
 from ti_current_repair.repeatability_v2.simnibs_adapter import (
     CorrectedCharmHeadBuilder,
+    FixedLabelMeshBuilder,
     SimNIBS46Adapter,
     SimNIBS46RemeshAdapter,
 )
+from ti_current_repair.repeatability_v2.scaffold import prepare_subject_scaffold
 
 
 def _write(path: Path, text: str) -> Path:
@@ -112,12 +115,15 @@ def test_remesh_rebuilds_head_and_both_electrode_geometries_unseeded(
         "ti_combined",
     ]
     electrode_events = [
-        event for event in manifest["events"]
+        event
+        for event in manifest["events"]
         if event["operation"] == "electrode_geometry_constructed"
     ]
     assert [event["pair"] for event in electrode_events] == [1, 2]
     assert all(event["seed"] is None for event in electrode_events)
     assert manifest["nifti_role"] == "not_generated_authoritative_stage"
+    assert manifest["segmentation_policy"] == "reuse_approved_corrected_maps"
+    assert manifest["segmentation_source_version"] == "4.0.1"
     assert manifest["currents_a"] == {
         "1": [0.001, -0.001],
         "2": [0.001, -0.001],
@@ -128,6 +134,51 @@ def test_remesh_rebuilds_head_and_both_electrode_geometries_unseeded(
     }
     assert manifest["electrode_names"]["1"] == ["F8", "P7"]
     assert {path: _sha(path) for path in inputs.paths} == before
+
+
+def test_remesh_retry_preserves_failed_attempt_and_promotes_only_success(
+    tmp_path: Path,
+) -> None:
+    class FailOnceAdapter(FakeAdapter):
+        failures = 0
+
+        def solve_component(self, geometry: Path, output: Path) -> Path:
+            result = super().solve_component(geometry, output)
+            if self.failures == 0:
+                self.failures += 1
+                raise RuntimeError("injected remesh failure")
+            return result
+
+    inputs = _inputs(tmp_path)
+    task = SimulationTask(
+        subject="sub-CC110174",
+        target="left_hippocampus",
+        condition="remesh",
+        repeat=1,
+    )
+    output_root = tmp_path / "v2-output"
+    kwargs = {
+        "task": task,
+        "inputs": inputs,
+        "expected_hashes": {path: _sha(path) for path in inputs.paths},
+        "output_root": output_root,
+        "adapter": FailOnceAdapter(),
+    }
+
+    with pytest.raises(RuntimeError, match="injected remesh failure"):
+        run_remesh_task(**kwargs)
+    task_root = (
+        output_root / task.subject / task.target / task.condition / task.repeat_tag
+    )
+    assert (task_root / "attempts/attempt_001/pair1_field.msh").is_file()
+    assert not (task_root / "task_manifest.json").exists()
+
+    manifest = run_remesh_task(**kwargs)
+    assert manifest["attempt"] == 2
+    assert all(
+        Path(record["path"]).is_relative_to(task_root / "attempts/attempt_002")
+        for record in manifest["outputs"]
+    )
 
 
 def test_existing_head_task_reuses_source_mesh_and_records_provenance(
@@ -159,7 +210,9 @@ def test_existing_head_task_reuses_source_mesh_and_records_provenance(
     )
 
     assert manifest["status"] == "complete"
-    assert manifest["head_mesh_policy"] == "reuse_prevalidated_segmentation_specific_mesh"
+    assert (
+        manifest["head_mesh_policy"] == "reuse_prevalidated_segmentation_specific_mesh"
+    )
     assert manifest["electrode_mesh_policy"] == "rebuild_unseeded_once_per_pair"
     assert manifest["source_head_mesh_path"] == str(mesh.resolve())
     assert manifest["source_head_mesh_sha256"] == before[mesh]
@@ -286,6 +339,8 @@ def test_pair_caches_are_separate_immutable_and_fixed_runs_never_place_electrode
     pair1 = _write(tmp_path / "remesh" / "pair1.msh", "field:geometry-pair1")
     pair2 = _write(tmp_path / "remesh" / "pair2.msh", "field:geometry-pair2")
     manifest = {
+        "segmentation_policy": "reuse_approved_corrected_maps",
+        "segmentation_source_version": "4.0.1",
         "subject": "sub-CC110174",
         "target": "left_hippocampus",
         "repeat": 7,
@@ -316,8 +371,12 @@ def test_pair_caches_are_separate_immutable_and_fixed_runs_never_place_electrode
         cache_manifest=Path(cache["manifest_path"]),
         output_root=tmp_path / "fixed-output",
         adapter=adapter,
+        expected_segmentation_policy="reuse_approved_corrected_maps",
+        expected_segmentation_source_version="4.0.1",
     )
     assert fixed["electrode_placement_invoked"] is False
+    assert fixed["segmentation_policy"] == "reuse_approved_corrected_maps"
+    assert fixed["segmentation_source_version"] == "4.0.1"
     assert [event["operation"] for event in fixed["events"]] == [
         "existing_mesh_component_solved",
         "existing_mesh_component_solved",
@@ -326,7 +385,70 @@ def test_pair_caches_are_separate_immutable_and_fixed_runs_never_place_electrode
     assert fixed["geometry_sha256"] == cache["geometry_sha256"]
 
 
-def test_simnibs46_adapter_calls_existing_mesh_fem_tdcs_contract(tmp_path: Path) -> None:
+def test_fixed_retry_preserves_failed_attempt_and_promotes_only_success(
+    tmp_path: Path,
+) -> None:
+    class FailOnceAdapter(FakeAdapter):
+        failures = 0
+
+        def solve_existing_mesh(
+            self, geometry: Path, output: Path, metadata: dict
+        ) -> Path:
+            result = super().solve_existing_mesh(geometry, output, metadata)
+            if self.failures == 0:
+                self.failures += 1
+                raise RuntimeError("injected fixed failure")
+            return result
+
+    source_adapter = FakeAdapter()
+    pair1 = _write(tmp_path / "remesh" / "pair1.msh", "field:geometry-pair1")
+    pair2 = _write(tmp_path / "remesh" / "pair2.msh", "field:geometry-pair2")
+    cache = prepare_pair_caches(
+        remesh_manifest={
+            "segmentation_policy": "reuse_approved_corrected_maps",
+            "segmentation_source_version": "4.0.1",
+            "subject": "sub-CC110174",
+            "target": "right_m1",
+            "repeat": 3,
+            "component_geometry_paths": {"1": str(pair1), "2": str(pair2)},
+            "currents_a": {"1": [0.001, -0.001], "2": [0.001, -0.001]},
+            "conductivity_by_tag": {"2": 0.275, "100": 1.4},
+            "electrode_surface_tags": {"1": [1005, 1006], "2": [1007, 1008]},
+            "solver_options": "-ksp_type cg",
+        },
+        cache_root=tmp_path / "cache",
+        adapter=source_adapter,
+    )
+    task = SimulationTask("sub-CC110174", "right_m1", "fixed_mesh", 1)
+    output_root = tmp_path / "fixed-output"
+    kwargs = {
+        "task": task,
+        "cache_manifest": Path(cache["manifest_path"]),
+        "output_root": output_root,
+        "adapter": FailOnceAdapter(),
+        "expected_segmentation_policy": "reuse_approved_corrected_maps",
+        "expected_segmentation_source_version": "4.0.1",
+    }
+
+    with pytest.raises(RuntimeError, match="injected fixed failure"):
+        run_fixed_task(**kwargs)
+    task_root = (
+        output_root / task.subject / task.target / task.condition / task.repeat_tag
+    )
+    assert (task_root / "attempts/attempt_001/pair1_field.msh").is_file()
+    assert not (task_root / "task_manifest.json").exists()
+
+    manifest = run_fixed_task(**kwargs)
+    assert manifest["attempt"] == 2
+    assert all(
+        Path(record["path"]).is_relative_to(task_root / "attempts/attempt_002")
+        for record in manifest["outputs"]
+    )
+
+
+def test_simnibs46_adapter_calls_existing_mesh_fem_tdcs_contract(
+    tmp_path: Path,
+) -> None:
     calls: list[tuple] = []
 
     class Elements:
@@ -439,12 +561,8 @@ def test_simnibs46_adapter_combines_when_only_nonbrain_geometry_changes(
     )
     second_nodes = first_nodes.copy()
     second_nodes[4] = [1.25, 1.0, 1.0]
-    first_connectivity = np.asarray(
-        [[1, 2, 3, 4], [2, 3, 4, 5]], dtype=np.int64
-    )
-    second_connectivity = np.asarray(
-        [[1, 2, 3, 4], [1, 3, 4, 5]], dtype=np.int64
-    )
+    first_connectivity = np.asarray([[1, 2, 3, 4], [2, 3, 4, 5]], dtype=np.int64)
+    second_connectivity = np.asarray([[1, 2, 3, 4], [1, 3, 4, 5]], dtype=np.int64)
     first = AugmentedMesh(
         HeadMesh(
             first_nodes,
@@ -767,6 +885,169 @@ def test_corrected_charm_builder_replaces_label_map_before_meshing(
     assert output.read_text(encoding="utf-8") == "head-mesh"
     assert len(observed_at_mesh) == 1
     assert np.array_equal(observed_at_mesh[0], corrected_values)
+
+
+def test_scaffold_is_prepared_once_and_fixed_label_builder_calls_only_meshmesh(
+    tmp_path: Path,
+) -> None:
+    import nibabel as nib
+
+    affine = np.eye(4)
+    subject = "sub-CC110174"
+    t1 = tmp_path / "T1.nii.gz"
+    t2 = tmp_path / "T2.nii.gz"
+    corrected = tmp_path / "corrected.nii.gz"
+    for path in (t1, t2):
+        nib.save(nib.Nifti1Image(np.ones((2, 2, 2), dtype=np.float32), affine), path)
+    nib.save(
+        nib.Nifti1Image(np.full((2, 2, 2), 7, dtype=np.uint16), affine),
+        corrected,
+    )
+    scaffold_root = tmp_path / "scaffolds" / subject
+    commands: list[list[str]] = []
+
+    def scaffold_runner(command: list[str], cwd: Path) -> None:
+        commands.append(command)
+        assert cwd == scaffold_root / "attempts" / "attempt_001"
+        if command[0] == "charm":
+            m2m = cwd / f"m2m_{subject}"
+            label = m2m / "label_prep" / "tissue_labeling_upsampled.nii.gz"
+            label.parent.mkdir(parents=True, exist_ok=True)
+            nib.save(
+                nib.Nifti1Image(np.ones((2, 2, 2), dtype=np.uint16), affine), label
+            )
+            _write(
+                m2m / "eeg_positions" / "EEG10-10_UI_Jurak_2007.csv",
+                "cap",
+            )
+        else:
+            assert command[0] == "meshmesh"
+            assert command[-2:] == ["--nthreads", "8"]
+            _write(Path(command[2]), "validation-mesh")
+
+    receipt = prepare_subject_scaffold(
+        subject=subject,
+        t1_path=t1,
+        t2_path=t2,
+        corrected_segmentation=corrected,
+        scaffold_root=scaffold_root,
+        expected_hashes={t1: _sha(t1), t2: _sha(t2), corrected: _sha(corrected)},
+        command_runner=scaffold_runner,
+        mesh_validator=lambda path: {
+            "nodes": 100,
+            "tetrahedra": 200,
+            "tissue_tags": [1, 2, 3, 4, 5],
+            "maximum_extent_mm": 200.0,
+        },
+    )
+
+    assert [command[0] for command in commands] == ["charm", "meshmesh"]
+    assert receipt["status"] == "ready"
+    assert receipt["attempt"] == 1
+    assert receipt["generated_segmentation_authoritative"] is False
+    assert receipt["corrected_label_mesh_qc"]["tetrahedra"] == 200
+    scaffold_manifest = scaffold_root / "scaffold_manifest.json"
+    assert (
+        json.loads(scaffold_manifest.read_text(encoding="utf-8"))["status"] == "ready"
+    )
+
+    mesh_commands: list[list[str]] = []
+
+    def mesh_runner(command: list[str], cwd: Path) -> None:
+        mesh_commands.append(command)
+        assert command[0] == "meshmesh"
+        assert "charm" not in command
+        assert command[-2:] == ["--nthreads", "8"]
+        _write(Path(command[2]), "direct-fixed-label-mesh")
+
+    builder = FixedLabelMeshBuilder(
+        subject=subject,
+        scaffold_manifest=scaffold_manifest,
+        workspace=tmp_path / "mesh-workspace",
+        nthreads=8,
+        command_runner=mesh_runner,
+    )
+    output = builder(corrected, tmp_path / "task" / "head.msh")
+
+    assert output.read_text(encoding="utf-8") == "direct-fixed-label-mesh"
+    assert len(mesh_commands) == 1
+    assert builder.eeg_cap_path.is_file()
+    assert builder.provenance["segmentation_rerun"] is False
+    assert builder.provenance["meshing_backend"] == "meshmesh"
+
+    ambiguous = json.loads(scaffold_manifest.read_text(encoding="utf-8"))
+    ambiguous.pop("segmentation_source_version")
+    scaffold_manifest.write_text(json.dumps(ambiguous), encoding="utf-8")
+    with pytest.raises(ValueError, match="Invalid SimNIBS 4.6 scaffold"):
+        FixedLabelMeshBuilder(
+            subject=subject,
+            scaffold_manifest=scaffold_manifest,
+            workspace=tmp_path / "ambiguous-workspace",
+        )
+
+
+def test_scaffold_retry_preserves_failed_attempt_and_promotes_only_success(
+    tmp_path: Path,
+) -> None:
+    import nibabel as nib
+
+    subject = "sub-CC110174"
+    affine = np.eye(4)
+    t1 = tmp_path / "T1.nii.gz"
+    t2 = tmp_path / "T2.nii.gz"
+    corrected = tmp_path / "corrected.nii.gz"
+    for path in (t1, t2, corrected):
+        nib.save(nib.Nifti1Image(np.ones((2, 2, 2), dtype=np.uint16), affine), path)
+    scaffold_root = tmp_path / "scaffolds" / subject
+    charm_calls = 0
+
+    def runner(command: list[str], cwd: Path) -> None:
+        nonlocal charm_calls
+        if command[0] == "charm":
+            charm_calls += 1
+            if charm_calls == 1:
+                _write(cwd / "partial-charm-output", "partial")
+                raise RuntimeError("injected scaffold failure")
+            m2m = cwd / f"m2m_{subject}"
+            label = m2m / "label_prep" / "tissue_labeling_upsampled.nii.gz"
+            label.parent.mkdir(parents=True, exist_ok=True)
+            nib.save(
+                nib.Nifti1Image(np.ones((2, 2, 2), dtype=np.uint16), affine), label
+            )
+            _write(m2m / "eeg_positions" / "EEG10-10_UI_Jurak_2007.csv", "cap")
+        else:
+            _write(Path(command[2]), "validation-mesh")
+
+    kwargs = {
+        "subject": subject,
+        "t1_path": t1,
+        "t2_path": t2,
+        "corrected_segmentation": corrected,
+        "scaffold_root": scaffold_root,
+        "expected_hashes": {
+            t1: _sha(t1),
+            t2: _sha(t2),
+            corrected: _sha(corrected),
+        },
+        "command_runner": runner,
+        "mesh_validator": lambda path: {
+            "nodes": 100,
+            "tetrahedra": 200,
+            "tissue_tags": [1, 2, 3],
+            "maximum_extent_mm": 200.0,
+        },
+    }
+    with pytest.raises(RuntimeError, match="injected scaffold failure"):
+        prepare_subject_scaffold(**kwargs)
+    assert (scaffold_root / "attempts/attempt_001/partial-charm-output").is_file()
+    assert not (scaffold_root / "scaffold_manifest.json").exists()
+
+    receipt = prepare_subject_scaffold(**kwargs)
+    assert receipt["attempt"] == 2
+    assert Path(receipt["attempt_root"]) == (scaffold_root / "attempts" / "attempt_002")
+    assert Path(receipt["generated_label"]).is_relative_to(
+        scaffold_root / "attempts" / "attempt_002"
+    )
 
 
 def test_remesh_adapter_accepts_explicit_runtime_and_conductivity_overrides(

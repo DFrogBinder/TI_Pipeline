@@ -25,6 +25,8 @@ def valid_config() -> dict[str, object]:
         "schema_version": 2,
         "simnibs_version": "4.6.0",
         "simnibs_module": "SimNIBS/4.6.0",
+        "segmentation_policy": "reuse_approved_corrected_maps",
+        "segmentation_source_version": "4.0.1",
         "subjects": list(CANONICAL_SUBJECTS),
         "targets": ["left_hippocampus", "right_m1"],
         "conditions": ["remesh", "fixed_mesh"],
@@ -128,7 +130,9 @@ def test_inventory_hashes_all_native_meshes_and_receipts_without_writes(
     assert not output.exists()
 
 
-def test_inventory_fails_closed_on_incomplete_or_duplicate_scope(tmp_path: Path) -> None:
+def test_inventory_fails_closed_on_incomplete_or_duplicate_scope(
+    tmp_path: Path,
+) -> None:
     path = _write(tmp_path / "one.msh", "one")
     receipt = _write(tmp_path / "complete.json", "complete")
     run = HistoricalRun(
@@ -180,4 +184,3 @@ def test_inventory_rejects_noncanonical_or_misrouted_cohort(tmp_path: Path) -> N
             expected_per_version=1,
             expected_versions=("3.2.6",),
         )
-

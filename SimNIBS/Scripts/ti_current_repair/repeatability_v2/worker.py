@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any
 
 from ti_current_repair.stimulation_config import resolve_confirmed_stimulation
 
@@ -22,10 +21,11 @@ from .precision import read_metric_table
 from .profile import OperationalProfile
 from .qc import export_manifest_qc
 from .simnibs_adapter import (
-    CorrectedCharmHeadBuilder,
+    FixedLabelMeshBuilder,
     SimNIBS46Adapter,
     SimNIBS46RemeshAdapter,
 )
+from .scaffold import prepare_subject_scaffold
 
 
 def simulation_manifest_path(
@@ -63,16 +63,22 @@ def _run_remesh(profile: OperationalProfile, task: SimulationTask) -> dict[str, 
     )
     workspace = (
         profile.output_root
-        / "_head_workspaces"
+        / "_mesh_workspaces"
         / task.subject
         / task.target
         / task.repeat_tag
     )
-    builder = CorrectedCharmHeadBuilder(
+    scaffold_manifest = (
+        profile.cache_root
+        / "_subject_scaffolds"
+        / task.subject
+        / "scaffold_manifest.json"
+    )
+    builder = FixedLabelMeshBuilder(
         subject=task.subject,
-        t1_path=subject_inputs.t1,
-        t2_path=subject_inputs.t2,
+        scaffold_manifest=scaffold_manifest,
         workspace=workspace,
+        nthreads=8,
     )
     adapter = SimNIBS46RemeshAdapter(
         stimulation=stimulation,
@@ -110,6 +116,10 @@ def _run_fixed(profile: OperationalProfile, task: SimulationTask) -> dict[str, o
         cache_manifest=cache_manifest,
         output_root=profile.output_root,
         adapter=SimNIBS46Adapter(),
+        expected_segmentation_policy=profile.study_config.segmentation_policy,
+        expected_segmentation_source_version=(
+            profile.study_config.segmentation_source_version
+        ),
     )
 
 
@@ -194,6 +204,27 @@ def _prepare_cache(
     )
 
 
+def _prepare_scaffold(
+    profile: OperationalProfile, mapping: dict[str, object]
+) -> dict[str, object]:
+    subject = CANONICAL_SUBJECTS[int(mapping["subject_index"])]
+    inputs = profile.subject_inputs[subject]
+    return prepare_subject_scaffold(
+        subject=subject,
+        t1_path=inputs.t1,
+        t2_path=inputs.t2,
+        corrected_segmentation=inputs.corrected_segmentation,
+        scaffold_root=profile.cache_root / "_subject_scaffolds" / subject,
+        expected_hashes={
+            inputs.t1: profile.source_image_sha256[subject]["t1"],
+            inputs.t2: profile.source_image_sha256[subject]["t2"],
+            inputs.corrected_segmentation: (
+                profile.study_config.corrected_segmentation_sha256[subject]
+            ),
+        },
+    )
+
+
 def _qc(profile: OperationalProfile, task: SimulationTask) -> dict[str, object]:
     manifest = simulation_manifest_path(
         output_root=profile.output_root,
@@ -213,6 +244,8 @@ def run_stage(
     *, profile: OperationalProfile, stage: str, task_index: int
 ) -> dict[str, object]:
     mapping = task_for_stage(stage, task_index)
+    if stage == "subject_scaffold_preparation":
+        return _prepare_scaffold(profile, mapping)
     if stage in {"left_hippocampus_remesh", "right_m1_remesh"}:
         return _run_remesh(profile, _task(profile, mapping))
     if stage in {"left_hippocampus_fixed", "right_m1_fixed"}:
@@ -226,4 +259,8 @@ def run_stage(
         return _prepare_cache(profile, mapping)
     if stage == "derived_nifti_qc":
         return _qc(profile, _task(profile, mapping))
+    if stage == "final_campaign_validation":
+        from .campaign_validation import validate_completed_campaign
+
+        return validate_completed_campaign(profile)
     raise ValueError(f"Unknown v2 production stage: {stage}")

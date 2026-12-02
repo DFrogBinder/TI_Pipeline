@@ -37,14 +37,25 @@ def _stage(
         cpus=8 if simulation else 1,
         memory_gb=32 if simulation else 8,
         walltime="08:00:00" if simulation else "02:00:00",
-        concurrency=50 if simulation else min(count, 50),
+        concurrency=min(count, 50),
     )
 
 
 def build_production_stage_plan() -> tuple[StageSpec, ...]:
     return (
-        _stage("left_hippocampus_remesh", 400, simulation=True),
-        _stage("right_m1_remesh", 400, simulation=True),
+        _stage("subject_scaffold_preparation", 10, simulation=True),
+        _stage(
+            "left_hippocampus_remesh",
+            400,
+            ("subject_scaffold_preparation",),
+            simulation=True,
+        ),
+        _stage(
+            "right_m1_remesh",
+            400,
+            ("subject_scaffold_preparation",),
+            simulation=True,
+        ),
         _stage(
             "remesh_native_extraction_validation",
             800,
@@ -77,6 +88,7 @@ def build_production_stage_plan() -> tuple[StageSpec, ...]:
             1600,
             ("final_native_extraction_geometry_validation",),
         ),
+        _stage("final_campaign_validation", 1, ("derived_nifti_qc",)),
     )
 
 
@@ -100,19 +112,18 @@ def preflight(
     evidence: Mapping[str, object],
     output_root: Path,
 ) -> dict[str, object]:
-    """Validate a full-scope pilot candidate without creating its output root."""
+    """Validate the full production release without creating its output root."""
 
     if output_root.exists() or output_root.is_symlink():
         raise ValueError(f"V2 output root must be new and isolated: {output_root}")
     checks = {
+        "evidence_status": evidence.get("status") == "ready",
         "simnibs_version": evidence.get("simnibs_version") == "4.6.0",
         "simnibs_module": evidence.get("simnibs_module") == config.simnibs_module,
         "scientific_python_ready": evidence.get("scientific_python_ready") is True,
         "meshing_api": evidence.get("meshing_api") is True,
         "fem_tdcs_api": evidence.get("fem_tdcs_api") is True,
-        "native_msh_float64_round_trip": evidence.get(
-            "native_msh_float64_round_trip"
-        )
+        "native_msh_float64_round_trip": evidence.get("native_msh_float64_round_trip")
         is True,
         "input_hashes_valid": evidence.get("input_hashes_valid") is True,
         "storage_available": int(evidence.get("available_storage_bytes", -1))
@@ -124,7 +135,7 @@ def preflight(
         raise ValueError(f"V2 preflight failed checks: {failed}")
     return {
         "schema_version": 2,
-        "status": "ready_for_pilot",
+        "status": "ready_for_production",
         "output_root": str(output_root.resolve(strict=False)),
         "output_root_created": False,
         "scope": {
@@ -134,6 +145,9 @@ def preflight(
             "repeats": config.repeat_count,
             "simulations": config.expected_simulations,
             "component_solves": config.expected_component_solves,
+            "segmentation_policy": config.segmentation_policy,
+            "segmentation_source_version": config.segmentation_source_version,
+            "meshing_and_simulation_version": config.simnibs_version,
         },
         "checks": checks,
         "resources": {
@@ -141,7 +155,7 @@ def preflight(
             "memory_gb": 32,
             "walltime": "08:00:00",
             "concurrency": 50,
-            "status": "candidate_pending_pilot",
+            "status": "full_scope_preflight_verified",
         },
         "retry_policy": {
             "max_automatic_retries": 1,
@@ -174,21 +188,26 @@ def production_release_gate(
     hpc_identity = tuple(str(hpc_pilot[key]) for key in PILOT_IDENTITY_KEYS)
     if local_identity != hpc_identity:
         raise ValueError("Local and HPC pilot receipt identities disagree")
-    if re.fullmatch(r"[0-9a-f]{64}", local_identity[0]) is None or re.fullmatch(
-        r"[0-9a-f]{64}", local_identity[1]
-    ) is None:
+    if (
+        re.fullmatch(r"[0-9a-f]{64}", local_identity[0]) is None
+        or re.fullmatch(r"[0-9a-f]{64}", local_identity[1]) is None
+    ):
         raise ValueError("Pilot receipts are not bound to SHA-256 identities")
     if re.fullmatch(r"[0-9a-f]{40,64}", local_identity[2]) is None:
         raise ValueError("Pilot receipts are not bound to a Git commit")
     if local_identity[3] != "4.6.0":
         raise ValueError("Pilot receipts are not bound to SimNIBS 4.6.0")
     jobs = hpc_pilot.get("slurm_jobs")
-    if not isinstance(jobs, list) or not jobs or any(
-        not isinstance(job, Mapping)
-        or not str(job.get("job_id", "")).isdigit()
-        or job.get("state") != "COMPLETED"
-        or job.get("exit_code") != "0:0"
-        for job in jobs
+    if (
+        not isinstance(jobs, list)
+        or not jobs
+        or any(
+            not isinstance(job, Mapping)
+            or not str(job.get("job_id", "")).isdigit()
+            or job.get("state") != "COMPLETED"
+            or job.get("exit_code") != "0:0"
+            for job in jobs
+        )
     ):
         raise ValueError("HPC pilot receipt lacks completed zero-exit Slurm jobs")
     comparison = hpc_pilot.get("local_hpc_comparison")
@@ -198,7 +217,11 @@ def production_release_gate(
         raise ValueError("HPC pilot comparison does not cover all pilot outcome rows")
     maximum = float(comparison.get("maximum_absolute_difference", math.nan))
     tolerance = float(comparison.get("atol", math.nan))
-    if not math.isfinite(maximum) or not math.isfinite(tolerance) or not 0 <= maximum <= tolerance:
+    if (
+        not math.isfinite(maximum)
+        or not math.isfinite(tolerance)
+        or not 0 <= maximum <= tolerance
+    ):
         raise ValueError("HPC pilot comparison exceeds its finite tolerance")
     return {
         "status": "ready_for_production",

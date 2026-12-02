@@ -10,6 +10,7 @@ from __future__ import annotations
 from copy import deepcopy
 import hashlib
 import inspect
+import json
 from pathlib import Path
 import shutil
 import subprocess
@@ -18,6 +19,7 @@ from typing import Any, Callable
 import numpy as np
 
 from .precision import require_float64
+from .inventory import sha256_file
 
 
 HEAD_VOLUME_TAGS = np.arange(1, 100, dtype=np.int64)
@@ -62,7 +64,9 @@ class CorrectedCharmHeadBuilder:
             if not path.is_file() or path.is_symlink():
                 raise FileNotFoundError(f"Missing or unsafe CHARM input: {path}")
         if self.workspace.is_symlink():
-            raise ValueError(f"Refusing symbolic-link CHARM workspace: {self.workspace}")
+            raise ValueError(
+                f"Refusing symbolic-link CHARM workspace: {self.workspace}"
+            )
         if self.workspace.exists() and any(self.workspace.iterdir()):
             raise RuntimeError(
                 f"Refusing to reuse non-empty remesh workspace: {self.workspace}"
@@ -93,7 +97,9 @@ class CorrectedCharmHeadBuilder:
             )
         values = np.asarray(corrected.dataobj, dtype=np.float64)
         if not np.isfinite(values).all() or not np.allclose(values, np.rint(values)):
-            raise ValueError("Corrected segmentation must contain finite integer labels")
+            raise ValueError(
+                "Corrected segmentation must contain finite integer labels"
+            )
         header = initialized.header.copy()
         header.set_data_dtype(np.uint16)
         nib.save(
@@ -108,6 +114,107 @@ class CorrectedCharmHeadBuilder:
             raise FileNotFoundError(f"CHARM did not create the head mesh: {generated}")
         output.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(generated, output)
+        return output
+
+
+class FixedLabelMeshBuilder:
+    """Mesh one approved label map directly with SimNIBS `meshmesh`."""
+
+    def __init__(
+        self,
+        *,
+        subject: str,
+        scaffold_manifest: Path,
+        workspace: Path,
+        nthreads: int = 8,
+        command_runner: Callable[[list[str], Path], None] = _run_command,
+    ) -> None:
+        self.subject = subject
+        self.scaffold_manifest = scaffold_manifest
+        self.workspace = workspace
+        self.nthreads = int(nthreads)
+        self.command_runner = command_runner
+        if self.nthreads < 1:
+            raise ValueError("meshmesh nthreads must be positive")
+        receipt = json.loads(scaffold_manifest.read_text(encoding="utf-8"))
+        if (
+            not isinstance(receipt, dict)
+            or receipt.get("schema_version") != 2
+            or receipt.get("status") != "ready"
+            or receipt.get("subject") != subject
+            or receipt.get("simnibs_version") != "4.6.0"
+            or receipt.get("segmentation_policy") != "reuse_approved_corrected_maps"
+            or receipt.get("segmentation_source_version") != "4.0.1"
+            or receipt.get("generated_segmentation_authoritative") is not False
+            or receipt.get("generated_segmentation_role")
+            != "registration_and_eeg_scaffold_only"
+            or receipt.get("source_outputs_modified") is not False
+        ):
+            raise ValueError(f"Invalid SimNIBS 4.6 scaffold: {scaffold_manifest}")
+        self._receipt = receipt
+        self.provenance: dict[str, object] = {}
+
+    @property
+    def eeg_cap_path(self) -> Path:
+        path = Path(str(self._receipt["eeg_cap"]))
+        if (
+            not path.is_file()
+            or path.is_symlink()
+            or sha256_file(path) != self._receipt["eeg_cap_sha256"]
+        ):
+            raise ValueError(f"Scaffold EEG cap changed: {path}")
+        return path
+
+    def __call__(self, corrected_segmentation: Path, output: Path) -> Path:
+        expected_path = Path(
+            str(self._receipt["authoritative_meshing_label"])
+        ).resolve()
+        expected_hash = str(self._receipt["authoritative_meshing_label_sha256"])
+        if (
+            not corrected_segmentation.is_file()
+            or corrected_segmentation.is_symlink()
+            or corrected_segmentation.resolve() != expected_path
+            or sha256_file(corrected_segmentation) != expected_hash
+        ):
+            raise ValueError(
+                f"Meshing label differs from the scaffold contract: {corrected_segmentation}"
+            )
+        workspace = self.workspace
+        if (
+            output.parent.name.startswith("attempt_")
+            and output.parent.parent.name == "attempts"
+        ):
+            workspace = workspace / output.parent.name
+        if workspace.is_symlink():
+            raise RuntimeError(f"meshmesh workspace cannot be a symlink: {workspace}")
+        if workspace.exists() and any(workspace.iterdir()):
+            raise RuntimeError(f"Refusing to reuse meshmesh workspace: {workspace}")
+        workspace.mkdir(parents=True, exist_ok=True)
+        generated = workspace / f"{self.subject}.msh"
+        command = [
+            "meshmesh",
+            str(corrected_segmentation),
+            str(generated),
+            "--nthreads",
+            str(self.nthreads),
+        ]
+        self.command_runner(command, workspace)
+        if not generated.is_file() or generated.stat().st_size <= 0:
+            raise FileNotFoundError(f"meshmesh did not create a mesh: {generated}")
+        output.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(generated), str(output))
+        self.provenance = {
+            "meshing_backend": "meshmesh",
+            "settings_policy": "installation_charm_ini",
+            "segmentation_rerun": False,
+            "command": command,
+            "scaffold_manifest": str(self.scaffold_manifest.resolve()),
+            "scaffold_manifest_sha256": sha256_file(self.scaffold_manifest),
+            "authoritative_meshing_label": str(corrected_segmentation.resolve()),
+            "authoritative_meshing_label_sha256": expected_hash,
+            "nthreads": self.nthreads,
+            "workspace": str(workspace.resolve()),
+        }
         return output
 
 
@@ -142,7 +249,9 @@ class SimNIBS46Adapter:
     def geometry_sha256(self, path: Path) -> str:
         mesh = self.mesh_io.read_msh(str(path))
         digest = hashlib.sha256()
-        self._hash_array(digest, "nodes", np.asarray(mesh.nodes.node_coord, dtype="<f8"))
+        self._hash_array(
+            digest, "nodes", np.asarray(mesh.nodes.node_coord, dtype="<f8")
+        )
         for label in ("elm_type", "node_number_list", "tag1", "tag2"):
             value = getattr(mesh.elm, label)
             self._hash_array(digest, label, np.asarray(value, dtype="<i8"))
@@ -156,9 +265,7 @@ class SimNIBS46Adapter:
         self.mesh_io.write_msh(mesh, str(output))
         return output
 
-    def solve_existing_mesh(
-        self, geometry: Path, output: Path, metadata: dict
-    ) -> Path:
+    def solve_existing_mesh(self, geometry: Path, output: Path, metadata: dict) -> Path:
         mesh = self.mesh_io.read_msh(str(geometry))
         conductivity_by_tag = {
             int(tag): float(value)
@@ -168,9 +275,7 @@ class SimNIBS46Adapter:
             [conductivity_by_tag.get(int(tag), 0.0) for tag in mesh.elm.tag1],
             dtype=np.float64,
         )
-        cond = self.mesh_io.ElementData(
-            conductivities, name="conductivity", mesh=mesh
-        )
+        cond = self.mesh_io.ElementData(conductivities, name="conductivity", mesh=mesh)
         tdcs_parameters = inspect.signature(self.fem.tdcs).parameters
         tdcs_var_kwargs = any(
             parameter.kind is inspect.Parameter.VAR_KEYWORD
@@ -207,7 +312,9 @@ class SimNIBS46Adapter:
         first = self.mesh_io.read_msh(str(pair1)).crop_mesh(tags=HEAD_VOLUME_TAGS)
         second = self.mesh_io.read_msh(str(pair2)).crop_mesh(tags=HEAD_VOLUME_TAGS)
         for label in ("elm_type", "tag1", "tag2"):
-            if not np.array_equal(getattr(first.elm, label), getattr(second.elm, label)):
+            if not np.array_equal(
+                getattr(first.elm, label), getattr(second.elm, label)
+            ):
                 raise ValueError(
                     f"Pair head-volume element geometry differs after electrode removal: {label}"
                 )
@@ -236,11 +343,11 @@ class SimNIBS46Adapter:
             )
         brain_nodes = np.unique(first_brain_connectivity)
         if np.any(brain_nodes < 1) or np.any(brain_nodes > len(first_nodes)):
-            raise ValueError("Pair head-volume meshes contain invalid brain connectivity")
+            raise ValueError(
+                "Pair head-volume meshes contain invalid brain connectivity"
+            )
         brain_indices = brain_nodes - 1
-        if not np.array_equal(
-            first_nodes[brain_indices], second_nodes[brain_indices]
-        ):
+        if not np.array_equal(first_nodes[brain_indices], second_nodes[brain_indices]):
             raise ValueError(
                 "Pair brain-volume node geometry differs after electrode removal"
             )
@@ -351,8 +458,14 @@ class SimNIBS46RemeshAdapter(SimNIBS46Adapter):
     def rebuild_head(self, segmentation: Path, output: Path) -> Path:
         result = self.head_builder(segmentation, output)
         if result != output or not output.is_file():
-            raise RuntimeError(f"Head builder did not create the requested mesh: {output}")
+            raise RuntimeError(
+                f"Head builder did not create the requested mesh: {output}"
+            )
         return result
+
+    def head_mesh_metadata(self) -> dict[str, object]:
+        value = getattr(self.head_builder, "provenance", {})
+        return dict(value) if isinstance(value, dict) else {}
 
     def _pair(self, pair: int) -> Any:
         if pair == 1:
@@ -375,9 +488,7 @@ class SimNIBS46RemeshAdapter(SimNIBS46Adapter):
         montage = self._pair(pair)
         tdcs = self.sim_struct.TDCSLIST()
         tdcs.mesh = self.mesh_io.read_msh(str(head_mesh))
-        if any(
-            isinstance(value, str) for value in (montage.anode, montage.cathode)
-        ):
+        if any(isinstance(value, str) for value in (montage.anode, montage.cathode)):
             if self.eeg_cap_path is None or not self.eeg_cap_path.is_file():
                 raise FileNotFoundError(
                     "String electrode positions require the generated CHARM EEG cap"
@@ -398,7 +509,9 @@ class SimNIBS46RemeshAdapter(SimNIBS46Adapter):
             name = str(raw_name) if raw_name is not None else ""
             configured_name = runtime_aliases.get(name.casefold())
             if configured_name is not None:
-                conductivity.value = self.conductivity_overrides_by_name[configured_name]
+                conductivity.value = self.conductivity_overrides_by_name[
+                    configured_name
+                ]
                 matched_overrides.add(configured_name)
                 runtime_names_by_configured[configured_name].append(name)
             elif name.casefold() == "electrode":
@@ -465,9 +578,7 @@ class SimNIBS46RemeshAdapter(SimNIBS46Adapter):
             "solver_options": getattr(tdcs, "solver_options", None),
             "n_workers": self.n_workers,
             "placement_seed": None,
-            "conductivity_overrides_by_name": dict(
-                self.conductivity_overrides_by_name
-            ),
+            "conductivity_overrides_by_name": dict(self.conductivity_overrides_by_name),
             "conductivity_aliases": {
                 key: list(value) for key, value in self.conductivity_aliases.items()
             },
@@ -484,13 +595,15 @@ class SimNIBS46RemeshAdapter(SimNIBS46Adapter):
         try:
             return dict(self._metadata_by_pair[pair])
         except KeyError as error:
-            raise ValueError(f"No placed geometry metadata recorded for pair {pair}") from error
+            raise ValueError(
+                f"No placed geometry metadata recorded for pair {pair}"
+            ) from error
 
     def solve_component(self, geometry: Path, output: Path) -> Path:
         try:
             pair = self._pair_by_geometry[str(geometry.resolve())]
         except KeyError as error:
-            raise ValueError(f"Geometry was not placed by this adapter: {geometry}") from error
-        return self.solve_existing_mesh(
-            geometry, output, self.geometry_metadata(pair)
-        )
+            raise ValueError(
+                f"Geometry was not placed by this adapter: {geometry}"
+            ) from error
+        return self.solve_existing_mesh(geometry, output, self.geometry_metadata(pair))

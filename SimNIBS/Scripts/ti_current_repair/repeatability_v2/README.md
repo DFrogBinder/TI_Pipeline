@@ -106,16 +106,48 @@ ti_current_repair/repeatability_v2/hpc/submit.sh preflight
 The campaign deliberately has no separate four-simulation local-versus-HPC
 pilot. `submit.sh run` requires the exact confirmation token
 `V2_RUN_CONFIRMATION=submit-full-1600`, reruns the read-only production
-preflight, and refuses an existing submission receipt. It submits the exact
-ten-stage graph: 10 subject scaffolds, 800 remesh simulations, remesh
-extraction, 20 fixed-cache preparations, 800 fixed simulations, final
-extraction, 1,600 derived-QC tasks, and one dependent final validator. It
-permits one automatic retry. Failed scaffold and simulation attempts remain in
-append-only `attempts/attempt_NNN` directories; only a complete attempt is
-referenced by the stable manifest. Preflight itself creates no output or cache
-root and submits no job. Every submission and worker process independently
-verifies the loaded module and the imported SimNIBS version before campaign
-work begins.
+preflight, and refuses an existing submission receipt. It submits only the
+first QOS-safe wave and one dependent controller. Each controller validates
+the completed artifacts before releasing the next wave. The unchanged full
+scope is 10 subject scaffolds, 800 remesh simulations, remesh extraction, 20
+fixed-cache preparations, 800 fixed simulations, final extraction, 1,600
+derived-QC tasks, and one final validator. The two QC waves retain the original
+worker indices 0--799 and 800--1599. No wave registers more than 821 task slots
+plus its controller, below Stanage's 1,000 submitted-job QOS limit, while all
+arrays retain `%50` concurrency.
+
+Every accepted Slurm job is appended immediately to
+`V2_SUBMISSION_RECEIPT`. A later submission failure therefore does not erase
+earlier job IDs. The controller refuses duplicate stage keys and does not
+release downstream work when artifacts are missing or invalid. Failed
+scaffold and simulation attempts remain in append-only
+`attempts/attempt_NNN` directories; only a complete attempt is referenced by
+the stable manifest. Preflight itself creates no output or cache root and
+submits no job. Every submission, controller and worker independently verifies
+the exact module and imported SimNIBS version.
+
+### Resume the currently completed remesh wave
+
+The December 2026 eager submission completed the 10 scaffold and 800 remesh
+tasks before the next 800-task array was rejected by the QOS submission cap.
+Do not rerun `submit.sh run` and do not replace its three-row receipt. Set the
+existing receipt and log paths explicitly, then attach the missing controller:
+
+```bash
+export V2_PROFILE=/absolute/path/campaign/operational_profile.json
+export V2_SUBMISSION_RECEIPT=/absolute/path/campaign/submitted_job_ids.tsv
+export V2_LOG_ROOT=/absolute/path/campaign/logs
+export SIMNIBS_MODULE=SimNIBS/4.6.0-foss-2025b
+export EXPECTED_SIMNIBS_VERSION=4.6.0
+bash ti_current_repair/repeatability_v2/hpc/submit.sh resume
+```
+
+`resume` is intentionally narrower than `run`: it requires an explicitly
+named, existing, non-symlink receipt and adds exactly one missing controller.
+That controller validates the first-wave outputs before it submits the 800
+remesh-extraction tasks. If a later controller submission is interrupted after
+some jobs have been accepted, the append-only receipt identifies the accepted
+subset and the release function submits only missing stage keys.
 
 The final validator requires all 1,600 task manifests, 4,800 native outcome
 rows, 3,200 geometry rows, 20 fixed caches, 10 subject scaffolds, and 1,600 QC

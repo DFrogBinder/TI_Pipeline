@@ -295,22 +295,34 @@ def submit_wave(
     receipt_path: Path,
     profile: Path,
     worker_script: Path,
+    log_root: Path | None = None,
     command_runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
 ) -> dict[str, str]:
     """Submit one wave and persist every accepted job before continuing."""
 
     existing = read_submission_receipt(receipt_path)
-    duplicate = [job.receipt_key for job in wave.jobs if job.receipt_key in existing]
-    if duplicate:
-        raise ValueError(f"Wave stages already recorded: {duplicate}")
     stages = {stage.name: stage for stage in build_production_stage_plan()}
-    accepted: dict[str, str] = {}
+    accepted: dict[str, str] = {
+        job.receipt_key: existing[job.receipt_key].job_id
+        for job in wave.jobs
+        if job.receipt_key in existing
+    }
     try:
         for job in wave.jobs:
             dependency_ids = tuple(
                 accepted[key] if key in accepted else existing[key].job_id
                 for key in job.depends_on
             )
+            dependency = (
+                "afterok:" + ":".join(dependency_ids) if dependency_ids else ""
+            )
+            if job.receipt_key in existing:
+                if existing[job.receipt_key].dependency != dependency:
+                    raise ValueError(
+                        f"Recorded dependency differs for {job.receipt_key}: "
+                        f"{existing[job.receipt_key].dependency!r} != {dependency!r}"
+                    )
+                continue
             command = build_sbatch_command(
                 stage=stages[job.worker_stage],
                 worker_script=worker_script,
@@ -318,14 +330,12 @@ def submit_wave(
                 profile=profile,
                 array_start=job.array_start,
                 array_end=job.array_end,
+                log_root=log_root,
             )
             result = command_runner(
                 command, check=True, capture_output=True, text=True
             )
             job_id = _parse_job_id(result)
-            dependency = (
-                "afterok:" + ":".join(dependency_ids) if dependency_ids else ""
-            )
             append_receipt_row(
                 receipt_path,
                 stage=job.receipt_key,
@@ -342,6 +352,175 @@ def submit_wave(
         )
         raise
     return accepted
+
+
+def _controller_receipt_key(wave: WaveSpec) -> str:
+    return f"controller_after_{wave.key}"
+
+
+def build_controller_command(
+    *,
+    wave: WaveSpec,
+    receipt_path: Path,
+    profile_path: Path,
+    controller_script: Path,
+    log_root: Path,
+    simnibs_module: str,
+    python_bin: str,
+    dependency_job_ids: tuple[str, ...],
+) -> list[str]:
+    if simnibs_module != "SimNIBS/4.6.0-foss-2025b":
+        raise ValueError("Controller requires SimNIBS/4.6.0-foss-2025b")
+    if not dependency_job_ids or any(not value.isdigit() for value in dependency_job_ids):
+        raise ValueError("Controller dependencies must be numeric Slurm job IDs")
+    exported = {
+        "V2_PROFILE": str(profile_path.resolve()),
+        "V2_SUBMISSION_RECEIPT": str(receipt_path.resolve()),
+        "V2_COMPLETED_WAVE": wave.key,
+        "V2_LOG_ROOT": str(log_root.resolve()),
+        "SIMNIBS_MODULE": simnibs_module,
+        "EXPECTED_SIMNIBS_VERSION": "4.6.0",
+        "PYTHON_BIN": python_bin,
+    }
+    if any("," in value for value in exported.values()):
+        raise ValueError("Slurm export values cannot contain commas")
+    return [
+        "sbatch",
+        "--parsable",
+        "--partition=sheffield",
+        "--cpus-per-task=1",
+        "--mem=8G",
+        "--time=02:00:00",
+        f"--job-name=repv2-controller-{wave.key}",
+        f"--output={log_root.resolve()}/repv2-controller-%j.out",
+        f"--error={log_root.resolve()}/repv2-controller-%j.err",
+        "--dependency=afterok:" + ":".join(dependency_job_ids),
+        "--export=ALL," + ",".join(f"{key}={value}" for key, value in exported.items()),
+        str(controller_script.resolve()),
+    ]
+
+
+def attach_wave_controller(
+    *,
+    wave: WaveSpec,
+    receipt_path: Path,
+    profile_path: Path,
+    controller_script: Path,
+    log_root: Path,
+    simnibs_module: str,
+    python_bin: str,
+    command_runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> dict[str, str]:
+    if not wave.attach_controller:
+        raise ValueError(f"Wave does not use a continuation controller: {wave.key}")
+    rows = read_submission_receipt(receipt_path)
+    key = _controller_receipt_key(wave)
+    if key in rows:
+        raise ValueError(f"Controller is already recorded: {key}")
+    missing = [job.receipt_key for job in wave.jobs if job.receipt_key not in rows]
+    if missing:
+        raise ValueError(f"Cannot attach controller; wave stages are missing: {missing}")
+    dependencies = tuple(rows[job.receipt_key].job_id for job in wave.jobs)
+    log_root.mkdir(parents=True, exist_ok=True)
+    command = build_controller_command(
+        wave=wave,
+        receipt_path=receipt_path,
+        profile_path=profile_path,
+        controller_script=controller_script,
+        log_root=log_root,
+        simnibs_module=simnibs_module,
+        python_bin=python_bin,
+        dependency_job_ids=dependencies,
+    )
+    try:
+        result = command_runner(command, check=True, capture_output=True, text=True)
+        job_id = _parse_job_id(result)
+        append_receipt_row(
+            receipt_path,
+            stage=key,
+            job_id=job_id,
+            dependency="afterok:" + ":".join(dependencies),
+        )
+    except Exception as error:
+        _write_failure(
+            receipt_path=receipt_path,
+            wave=wave,
+            error=error,
+            accepted={job.receipt_key: rows[job.receipt_key].job_id for job in wave.jobs},
+        )
+        raise
+    return {"controller_job_id": job_id, "completed_wave": wave.key}
+
+
+def attach_missing_controller(
+    *,
+    receipt_path: Path,
+    profile_path: Path,
+    controller_script: Path,
+    log_root: Path,
+    simnibs_module: str,
+    python_bin: str,
+    command_runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> dict[str, str]:
+    rows = read_submission_receipt(receipt_path)
+    candidates = []
+    for wave in build_production_wave_plan():
+        if not wave.attach_controller:
+            continue
+        if all(job.receipt_key in rows for job in wave.jobs) and _controller_receipt_key(
+            wave
+        ) not in rows:
+            candidates.append(wave)
+    if len(candidates) != 1:
+        raise ValueError(
+            "Expected exactly one fully submitted wave without a controller; "
+            f"found {[wave.key for wave in candidates]}"
+        )
+    return attach_wave_controller(
+        wave=candidates[0],
+        receipt_path=receipt_path,
+        profile_path=profile_path,
+        controller_script=controller_script,
+        log_root=log_root,
+        simnibs_module=simnibs_module,
+        python_bin=python_bin,
+        command_runner=command_runner,
+    )
+
+
+def release_wave_with_controller(
+    *,
+    wave: WaveSpec,
+    receipt_path: Path,
+    profile_path: Path,
+    worker_script: Path,
+    controller_script: Path,
+    log_root: Path,
+    simnibs_module: str,
+    python_bin: str,
+    command_runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> dict[str, object]:
+    jobs = submit_wave(
+        wave=wave,
+        receipt_path=receipt_path,
+        profile=profile_path,
+        worker_script=worker_script,
+        log_root=log_root,
+        command_runner=command_runner,
+    )
+    controller = None
+    if wave.attach_controller:
+        controller = attach_wave_controller(
+            wave=wave,
+            receipt_path=receipt_path,
+            profile_path=profile_path,
+            controller_script=controller_script,
+            log_root=log_root,
+            simnibs_module=simnibs_module,
+            python_bin=python_bin,
+            command_runner=command_runner,
+        )
+    return {"wave": wave.key, "jobs": jobs, "controller": controller}
 
 
 def advance_controller(
@@ -377,7 +556,7 @@ def advance_controller(
         }
     following = waves[index + 1]
     duplicate = [job.receipt_key for job in following.jobs if job.receipt_key in rows]
-    if duplicate:
+    if len(duplicate) == len(following.jobs):
         raise ValueError(f"Next wave is already released: {duplicate}")
     release = release_wave(following)
     return {

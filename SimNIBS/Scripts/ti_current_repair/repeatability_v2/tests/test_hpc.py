@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 import subprocess
 
+from ti_current_repair.repeatability_v2.cli import build_parser
 from ti_current_repair.repeatability_v2.hpc import (
     build_sbatch_command,
     task_for_stage,
@@ -69,33 +70,41 @@ def test_hpc_shell_scripts_parse_and_do_not_name_simnibs401() -> None:
     package = Path(__file__).resolve().parents[1]
     submit = package / "hpc" / "submit.sh"
     worker = package / "hpc" / "worker.slurm"
+    controller = package / "hpc" / "controller.slurm"
 
     assert subprocess.run(["bash", "-n", str(submit)], check=False).returncode == 0
     assert subprocess.run(["bash", "-n", str(worker)], check=False).returncode == 0
+    assert controller.is_file()
+    assert subprocess.run(["bash", "-n", str(controller)], check=False).returncode == 0
     assert "4.0.1" not in submit.read_text(encoding="utf-8")
     assert "4.0.1" not in worker.read_text(encoding="utf-8")
+    assert "4.0.1" not in controller.read_text(encoding="utf-8")
     assert "SIMNIBS_MODULE" in submit.read_text(encoding="utf-8")
     assert "EXPECTED_SIMNIBS_VERSION" in submit.read_text(encoding="utf-8")
     assert 'mkdir -p "${V2_LOG_ROOT}"' in submit.read_text(encoding="utf-8")
-    assert '"--output=${V2_LOG_ROOT}/%x-%A_%a.out"' in submit.read_text(
-        encoding="utf-8"
-    )
     submit_text = submit.read_text(encoding="utf-8")
     assert "V2_LOCAL_VALIDATION" not in submit_text
     assert "V2_HPC_PILOT" not in submit_text
     assert "release-gate" not in submit_text
     assert "V2_RUN_CONFIRMATION" in submit_text
     assert "submit-full-1600" in submit_text
-    assert "final_campaign_validation" in submit_text
-    assert "subject_scaffold_preparation" in submit_text
+    assert "initial-submit" in submit_text
+    assert "attach-controller" in submit_text
+    assert "submit_stage" not in submit_text
+    assert "resume" in submit_text
     assert "LOADEDMODULES" in submit_text
     assert "simnibs.__version__" in submit_text
-    assert "job_id=${submission%%;*}" in submit_text
-    assert '[[ ! "${job_id}" =~ ^[0-9]+$ ]]' in submit_text
+    assert "V2_SUBMISSION_RECEIPT" in submit_text
+    assert "Set V2_SUBMISSION_RECEIPT explicitly" in submit_text
     worker_text = worker.read_text(encoding="utf-8")
     assert "export PYTHONNOUSERSITE=1" in worker_text
     assert 'if ! module load "${SIMNIBS_MODULE}"' in worker_text
     assert "simnibs.__version__" in worker_text
+    controller_text = controller.read_text(encoding="utf-8")
+    assert "advance-controller" in controller_text
+    assert "SimNIBS/4.6.0-foss-2025b" in controller_text
+    assert "V2_SUBMISSION_RECEIPT" in controller_text
+    assert "V2_COMPLETED_WAVE" in controller_text
 
 
 def test_worker_manifest_path_matches_condition_and_repeat_layout(
@@ -116,3 +125,28 @@ def test_worker_manifest_path_matches_condition_and_repeat_layout(
         / "repeat_040"
         / "task_manifest.json"
     )
+
+
+def test_controller_cli_exposes_initial_attach_and_internal_advance() -> None:
+    parser = build_parser()
+    common = [
+        "--profile",
+        "/campaign/profile.json",
+        "--receipt",
+        "/campaign/submitted_job_ids.tsv",
+        "--log-root",
+        "/campaign/logs",
+        "--simnibs-module",
+        "SimNIBS/4.6.0-foss-2025b",
+    ]
+
+    assert parser.parse_args(["initial-submit", *common]).command == "initial-submit"
+    assert (
+        parser.parse_args(["attach-controller", *common]).command
+        == "attach-controller"
+    )
+    advanced = parser.parse_args(
+        ["advance-controller", *common, "--completed-wave", "initial_remesh"]
+    )
+    assert advanced.command == "advance-controller"
+    assert advanced.completed_wave == "initial_remesh"

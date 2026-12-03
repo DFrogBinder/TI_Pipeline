@@ -12,6 +12,8 @@ from ti_current_repair.repeatability_v2.orchestration import (
 from ti_current_repair.repeatability_v2.production_controller import (
     advance_controller,
     append_receipt_row,
+    attach_missing_controller,
+    attach_wave_controller,
     build_production_wave_plan,
     initialize_submission_receipt,
     read_submission_receipt,
@@ -92,10 +94,13 @@ def test_ranged_sbatch_command_keeps_global_qc_indices(tmp_path: Path) -> None:
         profile=tmp_path / "profile.json",
         array_start=800,
         array_end=1599,
+        log_root=tmp_path / "logs",
     )
 
     assert "--array=800-1599%50" in command
     assert "--dependency=afterok:123" in command
+    assert f"--output={tmp_path / 'logs'}/%x-%A_%a.out" in command
+    assert f"--error={tmp_path / 'logs'}/%x-%A_%a.err" in command
     assert any(
         value.startswith("--export=ALL,V2_STAGE=derived_nifti_qc")
         for value in command
@@ -271,3 +276,131 @@ def test_advance_controller_refuses_already_released_next_wave(
             receipt_path=receipt,
             release_wave=lambda wave: pytest.fail(f"released {wave.key}"),
         )
+
+
+def test_submit_wave_resumes_missing_jobs_without_resubmitting_cache(
+    tmp_path: Path,
+) -> None:
+    receipt = tmp_path / "submitted_job_ids.tsv"
+    initialize_submission_receipt(receipt)
+    append_receipt_row(receipt, stage="cache", job_id="200", dependency="")
+    submitted: list[list[str]] = []
+
+    def runner(
+        command: list[str], **_: object
+    ) -> subprocess.CompletedProcess[str]:
+        submitted.append(command)
+        return subprocess.CompletedProcess(
+            command, 0, stdout=f"{200 + len(submitted)}\n"
+        )
+
+    result = submit_wave(
+        wave=build_production_wave_plan()[2],
+        receipt_path=receipt,
+        profile=tmp_path / "profile.json",
+        worker_script=tmp_path / "worker.slurm",
+        command_runner=runner,
+    )
+
+    assert result == {"cache": "200", "left_fixed": "201", "right_fixed": "202"}
+    assert len(submitted) == 2
+    assert all("--dependency=afterok:200" in command for command in submitted)
+
+
+def test_attach_missing_controller_records_exact_46_controller_command(
+    tmp_path: Path,
+) -> None:
+    receipt = tmp_path / "submitted_job_ids.tsv"
+    receipt.write_text(
+        "stage\tjob_id\tdependency\n"
+        "subject_scaffolds\t100\t\n"
+        "left_remesh\t101\tafterok:100\n"
+        "right_remesh\t102\tafterok:100\n",
+        encoding="utf-8",
+    )
+    commands: list[list[str]] = []
+
+    def runner(
+        command: list[str], **_: object
+    ) -> subprocess.CompletedProcess[str]:
+        commands.append(command)
+        return subprocess.CompletedProcess(command, 0, stdout="103;cluster\n")
+
+    result = attach_missing_controller(
+        receipt_path=receipt,
+        profile_path=tmp_path / "profile.json",
+        controller_script=tmp_path / "controller.slurm",
+        log_root=tmp_path / "logs",
+        simnibs_module="SimNIBS/4.6.0-foss-2025b",
+        python_bin="python",
+        command_runner=runner,
+    )
+
+    assert result == {
+        "controller_job_id": "103",
+        "completed_wave": "initial_remesh",
+    }
+    assert len(commands) == 1
+    command = commands[0]
+    assert "--dependency=afterok:100:101:102" in command
+    export = next(value for value in command if value.startswith("--export="))
+    assert "V2_COMPLETED_WAVE=initial_remesh" in export
+    assert f"V2_SUBMISSION_RECEIPT={receipt}" in export
+    assert "SIMNIBS_MODULE=SimNIBS/4.6.0-foss-2025b" in export
+    assert read_submission_receipt(receipt)[
+        "controller_after_initial_remesh"
+    ].job_id == "103"
+
+
+def test_attach_wave_controller_refuses_duplicate_controller(tmp_path: Path) -> None:
+    receipt = tmp_path / "submitted_job_ids.tsv"
+    receipt.write_text(
+        "stage\tjob_id\tdependency\n"
+        "subject_scaffolds\t100\t\n"
+        "left_remesh\t101\tafterok:100\n"
+        "right_remesh\t102\tafterok:100\n"
+        "controller_after_initial_remesh\t103\tafterok:100:101:102\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="already recorded"):
+        attach_wave_controller(
+            wave=build_production_wave_plan()[0],
+            receipt_path=receipt,
+            profile_path=tmp_path / "profile.json",
+            controller_script=tmp_path / "controller.slurm",
+            log_root=tmp_path / "logs",
+            simnibs_module="SimNIBS/4.6.0-foss-2025b",
+            python_bin="python",
+            command_runner=lambda *_args, **_kwargs: pytest.fail("submitted"),
+        )
+
+
+def test_attach_wave_controller_records_submission_failure(tmp_path: Path) -> None:
+    receipt = tmp_path / "submitted_job_ids.tsv"
+    receipt.write_text(
+        "stage\tjob_id\tdependency\n"
+        "subject_scaffolds\t100\t\n"
+        "left_remesh\t101\tafterok:100\n"
+        "right_remesh\t102\tafterok:100\n",
+        encoding="utf-8",
+    )
+
+    def runner(command: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+        raise subprocess.CalledProcessError(1, command, stderr="controller QOS failure")
+
+    with pytest.raises(subprocess.CalledProcessError):
+        attach_wave_controller(
+            wave=build_production_wave_plan()[0],
+            receipt_path=receipt,
+            profile_path=tmp_path / "profile.json",
+            controller_script=tmp_path / "controller.slurm",
+            log_root=tmp_path / "logs",
+            simnibs_module="SimNIBS/4.6.0-foss-2025b",
+            python_bin="python",
+            command_runner=runner,
+        )
+
+    failures = list(tmp_path.glob("submitted_job_ids.initial_remesh.failure-*.json"))
+    assert len(failures) == 1
+    assert "controller QOS failure" in failures[0].read_text(encoding="utf-8")

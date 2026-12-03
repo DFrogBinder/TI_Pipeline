@@ -79,6 +79,7 @@ def build_sbatch_command(
     profile: Path,
     array_start: int = 0,
     array_end: int | None = None,
+    log_root: Path | None = None,
 ) -> list[str]:
     if array_end is None:
         array_end = stage.task_count - 1
@@ -99,6 +100,14 @@ def build_sbatch_command(
         f"--job-name=repv2-{stage.name}",
         ("--export=ALL," f"V2_STAGE={stage.name},V2_PROFILE={profile}"),
     ]
+    if log_root is not None:
+        root = log_root.resolve()
+        command.extend(
+            (
+                f"--output={root}/%x-%A_%a.out",
+                f"--error={root}/%x-%A_%a.err",
+            )
+        )
     if dependency_job_ids:
         if any(not value.isdigit() for value in dependency_job_ids):
             raise ValueError("Slurm dependency job IDs must be numeric")

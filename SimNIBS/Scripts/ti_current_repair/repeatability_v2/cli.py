@@ -54,6 +54,23 @@ def build_parser() -> argparse.ArgumentParser:
     worker.add_argument("--profile", required=True)
     worker.add_argument("--stage", required=True)
     worker.add_argument("--task-index", type=int, required=True)
+    controller_defaults = Path(__file__).resolve().parent / "hpc"
+    for name in ("initial-submit", "attach-controller", "advance-controller"):
+        controller = subparsers.add_parser(name)
+        controller.add_argument("--profile", required=True)
+        controller.add_argument("--receipt", required=True)
+        controller.add_argument("--log-root", required=True)
+        controller.add_argument("--simnibs-module", required=True)
+        controller.add_argument("--python-bin", default="python")
+        controller.add_argument(
+            "--worker-script", default=str(controller_defaults / "worker.slurm")
+        )
+        controller.add_argument(
+            "--controller-script",
+            default=str(controller_defaults / "controller.slurm"),
+        )
+        if name == "advance-controller":
+            controller.add_argument("--completed-wave", required=True)
     return parser
 
 
@@ -129,7 +146,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "schema_version": 2,
             "stages": [asdict(stage) for stage in build_production_stage_plan()],
         }
-    else:
+    elif args.command == "run-stage":
         from .worker import run_stage
 
         result = run_stage(
@@ -137,5 +154,61 @@ def main(argv: Sequence[str] | None = None) -> int:
             stage=args.stage,
             task_index=args.task_index,
         )
+    else:
+        from .production_controller import (
+            advance_controller,
+            attach_missing_controller,
+            build_production_wave_plan,
+            initialize_submission_receipt,
+            release_wave_with_controller,
+        )
+
+        profile_path = Path(args.profile).expanduser().resolve(strict=True)
+        receipt_path = Path(args.receipt).expanduser().resolve(strict=False)
+        log_root = Path(args.log_root).expanduser().resolve(strict=False)
+        worker_script = Path(args.worker_script).expanduser().resolve(strict=True)
+        controller_script = (
+            Path(args.controller_script).expanduser().resolve(strict=True)
+        )
+        if args.simnibs_module != "SimNIBS/4.6.0-foss-2025b":
+            raise ValueError("Controller commands require SimNIBS/4.6.0-foss-2025b")
+        if args.command == "initial-submit":
+            initialize_submission_receipt(receipt_path)
+            result = release_wave_with_controller(
+                wave=build_production_wave_plan()[0],
+                receipt_path=receipt_path,
+                profile_path=profile_path,
+                worker_script=worker_script,
+                controller_script=controller_script,
+                log_root=log_root,
+                simnibs_module=args.simnibs_module,
+                python_bin=args.python_bin,
+            )
+        elif args.command == "attach-controller":
+            result = attach_missing_controller(
+                receipt_path=receipt_path,
+                profile_path=profile_path,
+                controller_script=controller_script,
+                log_root=log_root,
+                simnibs_module=args.simnibs_module,
+                python_bin=args.python_bin,
+            )
+        else:
+            profile = load_profile(profile_path)
+            result = advance_controller(
+                profile=profile,
+                completed_wave_key=args.completed_wave,
+                receipt_path=receipt_path,
+                release_wave=lambda wave: release_wave_with_controller(
+                    wave=wave,
+                    receipt_path=receipt_path,
+                    profile_path=profile_path,
+                    worker_script=worker_script,
+                    controller_script=controller_script,
+                    log_root=log_root,
+                    simnibs_module=args.simnibs_module,
+                    python_bin=args.python_bin,
+                ),
+            )
     print(json.dumps(result, indent=2, sort_keys=True, allow_nan=False))
     return 0

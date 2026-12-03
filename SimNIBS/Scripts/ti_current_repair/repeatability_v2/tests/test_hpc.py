@@ -108,6 +108,10 @@ def test_hpc_shell_scripts_parse_and_do_not_name_simnibs401() -> None:
     assert "SimNIBS/4.6.0-foss-2025b" in controller_text
     assert "V2_SUBMISSION_RECEIPT" in controller_text
     assert "V2_COMPLETED_WAVE" in controller_text
+    assert "V2_PIPELINE_DIR" in controller_text
+    assert "V2_WORKER_SCRIPT" in controller_text
+    assert "V2_CONTROLLER_SCRIPT" in controller_text
+    assert "BASH_SOURCE" not in controller_text
 
 
 def test_worker_manifest_path_matches_condition_and_repeat_layout(
@@ -130,7 +134,7 @@ def test_worker_manifest_path_matches_condition_and_repeat_layout(
     )
 
 
-def test_controller_cli_exposes_initial_attach_and_internal_advance() -> None:
+def test_controller_cli_exposes_initial_attach_retry_and_internal_advance() -> None:
     parser = build_parser()
     common = [
         "--profile",
@@ -153,3 +157,15 @@ def test_controller_cli_exposes_initial_attach_and_internal_advance() -> None:
     )
     assert advanced.command == "advance-controller"
     assert advanced.completed_wave == "initial_remesh"
+    retry = parser.parse_args(
+        [
+            "retry-controller",
+            *common,
+            "--completed-wave",
+            "initial_remesh",
+            "--failed-controller-job-id",
+            "103",
+        ]
+    )
+    assert retry.command == "retry-controller"
+    assert retry.failed_controller_job_id == "103"

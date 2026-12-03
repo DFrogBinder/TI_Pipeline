@@ -154,6 +154,22 @@ interrupted after some jobs have been accepted, the append-only receipt
 identifies the accepted subset; `resume` submits only missing stage keys and
 then restores that wave's controller.
 
+Controllers receive the absolute pipeline directory plus worker and controller
+script paths through their Slurm environment; they never derive repository
+paths from `BASH_SOURCE`, because Slurm executes a spooled script copy. If a
+recorded controller fails before releasing its successor, preserve its receipt
+row and append an explicitly bound retry:
+
+```bash
+export V2_COMPLETED_WAVE=initial_remesh
+export V2_FAILED_CONTROLLER_JOB_ID=12345678
+bash ti_current_repair/repeatability_v2/hpc/submit.sh retry-controller
+```
+
+The failed job ID must match the latest controller recorded for that wave. The
+retry receives a distinct `controller_retry_NNN_after_*` receipt key and runs
+the same fail-closed artifact validation before releasing downstream work.
+
 The final validator requires all 1,600 task manifests, 4,800 native outcome
 rows, 3,200 geometry rows, 20 fixed caches, 10 subject scaffolds, and 1,600 QC
 receipts. It verifies

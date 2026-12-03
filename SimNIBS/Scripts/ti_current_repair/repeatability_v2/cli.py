@@ -55,7 +55,12 @@ def build_parser() -> argparse.ArgumentParser:
     worker.add_argument("--stage", required=True)
     worker.add_argument("--task-index", type=int, required=True)
     controller_defaults = Path(__file__).resolve().parent / "hpc"
-    for name in ("initial-submit", "attach-controller", "advance-controller"):
+    for name in (
+        "initial-submit",
+        "attach-controller",
+        "retry-controller",
+        "advance-controller",
+    ):
         controller = subparsers.add_parser(name)
         controller.add_argument("--profile", required=True)
         controller.add_argument("--receipt", required=True)
@@ -69,8 +74,10 @@ def build_parser() -> argparse.ArgumentParser:
             "--controller-script",
             default=str(controller_defaults / "controller.slurm"),
         )
-        if name == "advance-controller":
+        if name in {"retry-controller", "advance-controller"}:
             controller.add_argument("--completed-wave", required=True)
+        if name == "retry-controller":
+            controller.add_argument("--failed-controller-job-id", required=True)
     return parser
 
 
@@ -161,6 +168,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             build_production_wave_plan,
             initialize_submission_receipt,
             release_wave_with_controller,
+            retry_failed_controller,
             resume_campaign_submission,
         )
 
@@ -195,6 +203,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     log_root=log_root,
                     simnibs_module=args.simnibs_module,
                     python_bin=args.python_bin,
+                    worker_script=worker_script,
                 ),
                 release_wave=lambda wave: release_wave_with_controller(
                     wave=wave,
@@ -206,6 +215,18 @@ def main(argv: Sequence[str] | None = None) -> int:
                     simnibs_module=args.simnibs_module,
                     python_bin=args.python_bin,
                 ),
+            )
+        elif args.command == "retry-controller":
+            result = retry_failed_controller(
+                receipt_path=receipt_path,
+                profile_path=profile_path,
+                controller_script=controller_script,
+                log_root=log_root,
+                simnibs_module=args.simnibs_module,
+                python_bin=args.python_bin,
+                completed_wave_key=args.completed_wave,
+                failed_controller_job_id=args.failed_controller_job_id,
+                worker_script=worker_script,
             )
         else:
             profile = load_profile(profile_path)

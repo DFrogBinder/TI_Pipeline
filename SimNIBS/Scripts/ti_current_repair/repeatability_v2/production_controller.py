@@ -375,16 +375,26 @@ def build_controller_command(
     simnibs_module: str,
     python_bin: str,
     dependency_job_ids: tuple[str, ...],
+    worker_script: Path | None = None,
 ) -> list[str]:
     if simnibs_module != "SimNIBS/4.6.0-foss-2025b":
         raise ValueError("Controller requires SimNIBS/4.6.0-foss-2025b")
     if any(not value.isdigit() for value in dependency_job_ids):
         raise ValueError("Controller dependencies must be numeric Slurm job IDs")
+    controller_path = controller_script.resolve()
+    worker_path = (
+        worker_script.resolve()
+        if worker_script is not None
+        else controller_path.with_name("worker.slurm")
+    )
     exported = {
         "V2_PROFILE": str(profile_path.resolve()),
         "V2_SUBMISSION_RECEIPT": str(receipt_path.resolve()),
         "V2_COMPLETED_WAVE": wave.key,
         "V2_LOG_ROOT": str(log_root.resolve()),
+        "V2_PIPELINE_DIR": str(Path(__file__).resolve().parents[2]),
+        "V2_WORKER_SCRIPT": str(worker_path),
+        "V2_CONTROLLER_SCRIPT": str(controller_path),
         "SIMNIBS_MODULE": simnibs_module,
         "EXPECTED_SIMNIBS_VERSION": "4.6.0",
         "PYTHON_BIN": python_bin,
@@ -402,7 +412,7 @@ def build_controller_command(
         f"--output={log_root.resolve()}/repv2-controller-%j.out",
         f"--error={log_root.resolve()}/repv2-controller-%j.err",
         "--export=ALL," + ",".join(f"{key}={value}" for key, value in exported.items()),
-        str(controller_script.resolve()),
+        str(controller_path),
     ]
     if dependency_job_ids:
         command.insert(-2, "--dependency=afterok:" + ":".join(dependency_job_ids))
@@ -419,12 +429,14 @@ def attach_wave_controller(
     simnibs_module: str,
     python_bin: str,
     wait_for_wave_jobs: bool = True,
+    worker_script: Path | None = None,
+    controller_receipt_key: str | None = None,
     command_runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
 ) -> dict[str, str]:
     if not wave.attach_controller:
         raise ValueError(f"Wave does not use a continuation controller: {wave.key}")
     rows = read_submission_receipt(receipt_path)
-    key = _controller_receipt_key(wave)
+    key = controller_receipt_key or _controller_receipt_key(wave)
     if key in rows:
         raise ValueError(f"Controller is already recorded: {key}")
     missing = [job.receipt_key for job in wave.jobs if job.receipt_key not in rows]
@@ -445,6 +457,7 @@ def attach_wave_controller(
         simnibs_module=simnibs_module,
         python_bin=python_bin,
         dependency_job_ids=dependencies,
+        worker_script=worker_script,
     )
     try:
         result = command_runner(command, check=True, capture_output=True, text=True)
@@ -476,6 +489,7 @@ def attach_missing_controller(
     log_root: Path,
     simnibs_module: str,
     python_bin: str,
+    worker_script: Path | None = None,
     command_runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
 ) -> dict[str, str]:
     rows = read_submission_receipt(receipt_path)
@@ -501,8 +515,70 @@ def attach_missing_controller(
         simnibs_module=simnibs_module,
         python_bin=python_bin,
         wait_for_wave_jobs=False,
+        worker_script=worker_script,
         command_runner=command_runner,
     )
+
+
+def retry_failed_controller(
+    *,
+    receipt_path: Path,
+    profile_path: Path,
+    controller_script: Path,
+    log_root: Path,
+    simnibs_module: str,
+    python_bin: str,
+    completed_wave_key: str,
+    failed_controller_job_id: str,
+    worker_script: Path | None = None,
+    command_runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> dict[str, str]:
+    """Append a distinct immediate retry for one explicitly identified controller."""
+
+    waves = {wave.key: wave for wave in build_production_wave_plan()}
+    if completed_wave_key not in waves:
+        raise ValueError(f"Unknown completed wave: {completed_wave_key}")
+    wave = waves[completed_wave_key]
+    base_key = _controller_receipt_key(wave)
+    rows = read_submission_receipt(receipt_path)
+    attempts: list[tuple[int, str, ReceiptRow]] = []
+    if base_key in rows:
+        attempts.append((0, base_key, rows[base_key]))
+    retry_pattern = re.compile(
+        rf"^controller_retry_([0-9]{{3}})_after_{re.escape(wave.key)}$"
+    )
+    for key, row in rows.items():
+        match = retry_pattern.fullmatch(key)
+        if match is not None:
+            attempts.append((int(match.group(1)), key, row))
+    if not attempts:
+        raise ValueError(f"No recorded controller exists for wave {wave.key}")
+    latest_attempt, _, latest_row = max(attempts)
+    if latest_row.job_id != failed_controller_job_id:
+        raise ValueError(
+            "Failed controller job ID does not match the latest recorded "
+            f"controller for {wave.key}: {failed_controller_job_id!r} != "
+            f"{latest_row.job_id!r}"
+        )
+    retry_key = f"controller_retry_{latest_attempt + 1:03d}_after_{wave.key}"
+    result = attach_wave_controller(
+        wave=wave,
+        receipt_path=receipt_path,
+        profile_path=profile_path,
+        controller_script=controller_script,
+        log_root=log_root,
+        simnibs_module=simnibs_module,
+        python_bin=python_bin,
+        wait_for_wave_jobs=False,
+        worker_script=worker_script,
+        controller_receipt_key=retry_key,
+        command_runner=command_runner,
+    )
+    return {
+        **result,
+        "retry_stage": retry_key,
+        "failed_controller_job_id": failed_controller_job_id,
+    }
 
 
 def resume_campaign_submission(
@@ -516,7 +592,16 @@ def resume_campaign_submission(
     rows = read_submission_receipt(receipt_path)
     waves = build_production_wave_plan()
     allowed = {key for wave in waves for key in _wave_receipt_keys(wave)}
-    unknown = sorted(set(rows) - allowed)
+    retry_patterns = tuple(
+        re.compile(rf"^controller_retry_[0-9]{{3}}_after_{re.escape(wave.key)}$")
+        for wave in waves
+        if wave.attach_controller
+    )
+    unknown = sorted(
+        key
+        for key in set(rows) - allowed
+        if not any(pattern.fullmatch(key) for pattern in retry_patterns)
+    )
     if unknown:
         raise ValueError(f"Submission receipt has unknown stage keys: {unknown}")
 
@@ -595,6 +680,7 @@ def release_wave_with_controller(
             log_root=log_root,
             simnibs_module=simnibs_module,
             python_bin=python_bin,
+            worker_script=worker_script,
             command_runner=command_runner,
         )
     return {"wave": wave.key, "jobs": jobs, "controller": controller}

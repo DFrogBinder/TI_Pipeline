@@ -86,8 +86,31 @@ case "${ACTION}" in
       --worker-script "${SCRIPT_DIR}/worker.slurm" \
       --controller-script "${SCRIPT_DIR}/controller.slurm"
     ;;
+  retry-controller)
+    if [[ -z "${RECEIPT_WAS_EXPLICIT}" ]]; then
+      echo "Set V2_SUBMISSION_RECEIPT explicitly when retrying a controller" >&2
+      exit 2
+    fi
+    : "${V2_COMPLETED_WAVE:?Set V2_COMPLETED_WAVE explicitly}"
+    : "${V2_FAILED_CONTROLLER_JOB_ID:?Set V2_FAILED_CONTROLLER_JOB_ID explicitly}"
+    if [[ ! -f "${V2_SUBMISSION_RECEIPT}" || -L "${V2_SUBMISSION_RECEIPT}" ]]; then
+      echo "Existing submission receipt is missing or unsafe: ${V2_SUBMISSION_RECEIPT}" >&2
+      exit 2
+    fi
+    mkdir -p "${V2_LOG_ROOT}"
+    "${PYTHON_BIN}" -m ti_current_repair.repeatability_v2 retry-controller \
+      --profile "${V2_PROFILE}" \
+      --receipt "${V2_SUBMISSION_RECEIPT}" \
+      --log-root "${V2_LOG_ROOT}" \
+      --simnibs-module "${SIMNIBS_MODULE}" \
+      --python-bin "${PYTHON_BIN}" \
+      --worker-script "${SCRIPT_DIR}/worker.slurm" \
+      --controller-script "${SCRIPT_DIR}/controller.slurm" \
+      --completed-wave "${V2_COMPLETED_WAVE}" \
+      --failed-controller-job-id "${V2_FAILED_CONTROLLER_JOB_ID}"
+    ;;
   *)
-    echo "Usage: submit.sh [preflight|run|resume]" >&2
+    echo "Usage: submit.sh [preflight|run|resume|retry-controller]" >&2
     exit 2
     ;;
 esac

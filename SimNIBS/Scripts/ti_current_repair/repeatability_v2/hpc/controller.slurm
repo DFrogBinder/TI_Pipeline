@@ -7,14 +7,13 @@
 
 set -euo pipefail
 
-SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-PACKAGE_DIR=$(cd "${SCRIPT_DIR}/.." && pwd)
-SCRIPTS_DIR=$(cd "${PACKAGE_DIR}/../.." && pwd)
-
 : "${V2_PROFILE:?V2_PROFILE is required}"
 : "${V2_SUBMISSION_RECEIPT:?V2_SUBMISSION_RECEIPT is required}"
 : "${V2_COMPLETED_WAVE:?V2_COMPLETED_WAVE is required}"
 : "${V2_LOG_ROOT:?V2_LOG_ROOT is required}"
+: "${V2_PIPELINE_DIR:?V2_PIPELINE_DIR is required}"
+: "${V2_WORKER_SCRIPT:?V2_WORKER_SCRIPT is required}"
+: "${V2_CONTROLLER_SCRIPT:?V2_CONTROLLER_SCRIPT is required}"
 : "${SIMNIBS_MODULE:?SIMNIBS_MODULE is required}"
 : "${EXPECTED_SIMNIBS_VERSION:?EXPECTED_SIMNIBS_VERSION is required}"
 PYTHON_BIN=${PYTHON_BIN:-python}
@@ -37,13 +36,22 @@ if ! "${PYTHON_BIN}" -c 'import simnibs, sys; sys.exit(0 if str(simnibs.__versio
   exit 2
 fi
 
-cd "${SCRIPTS_DIR}"
+if [[ ! -d "${V2_PIPELINE_DIR}" ]]; then
+  echo "Pipeline directory is missing: ${V2_PIPELINE_DIR}" >&2
+  exit 2
+fi
+if [[ ! -f "${V2_WORKER_SCRIPT}" || ! -f "${V2_CONTROLLER_SCRIPT}" ]]; then
+  echo "Controller script paths are missing" >&2
+  exit 2
+fi
+
+cd "${V2_PIPELINE_DIR}"
 "${PYTHON_BIN}" -m ti_current_repair.repeatability_v2 advance-controller \
   --profile "${V2_PROFILE}" \
   --receipt "${V2_SUBMISSION_RECEIPT}" \
   --log-root "${V2_LOG_ROOT}" \
   --simnibs-module "${SIMNIBS_MODULE}" \
   --python-bin "${PYTHON_BIN}" \
-  --worker-script "${SCRIPT_DIR}/worker.slurm" \
-  --controller-script "${SCRIPT_DIR}/controller.slurm" \
+  --worker-script "${V2_WORKER_SCRIPT}" \
+  --controller-script "${V2_CONTROLLER_SCRIPT}" \
   --completed-wave "${V2_COMPLETED_WAVE}"

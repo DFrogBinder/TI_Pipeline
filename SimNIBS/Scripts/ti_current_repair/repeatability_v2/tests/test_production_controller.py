@@ -14,10 +14,12 @@ from ti_current_repair.repeatability_v2.production_controller import (
     append_receipt_row,
     attach_missing_controller,
     attach_wave_controller,
+    build_controller_command,
     build_production_wave_plan,
     initialize_submission_receipt,
     read_submission_receipt,
     release_wave_with_controller,
+    retry_failed_controller,
     resume_campaign_submission,
     submit_wave,
 )
@@ -391,6 +393,66 @@ def test_attach_wave_controller_keeps_dependency_for_new_active_wave(
         "controller_after_initial_remesh"
     ]
     assert controller.dependency == "afterok:100:101:102"
+
+
+def test_controller_command_exports_absolute_repo_and_script_paths(
+    tmp_path: Path,
+) -> None:
+    command = build_controller_command(
+        wave=build_production_wave_plan()[0],
+        receipt_path=tmp_path / "receipt.tsv",
+        profile_path=tmp_path / "profile.json",
+        controller_script=tmp_path / "hpc" / "controller.slurm",
+        log_root=tmp_path / "logs",
+        simnibs_module="SimNIBS/4.6.0-foss-2025b",
+        python_bin="python",
+        dependency_job_ids=(),
+    )
+
+    export = next(value for value in command if value.startswith("--export="))
+    assert "V2_PIPELINE_DIR=" in export
+    assert f"V2_WORKER_SCRIPT={tmp_path / 'hpc' / 'worker.slurm'}" in export
+    assert f"V2_CONTROLLER_SCRIPT={tmp_path / 'hpc' / 'controller.slurm'}" in export
+
+
+def test_retry_failed_controller_appends_distinct_attempt_without_dependency(
+    tmp_path: Path,
+) -> None:
+    receipt = tmp_path / "submitted_job_ids.tsv"
+    receipt.write_text(
+        "stage\tjob_id\tdependency\n"
+        "subject_scaffolds\t100\t\n"
+        "left_remesh\t101\tafterok:100\n"
+        "right_remesh\t102\tafterok:100\n"
+        "controller_after_initial_remesh\t103\t\n",
+        encoding="utf-8",
+    )
+    commands: list[list[str]] = []
+
+    def runner(
+        command: list[str], **_: object
+    ) -> subprocess.CompletedProcess[str]:
+        commands.append(command)
+        return subprocess.CompletedProcess(command, 0, stdout="104\n")
+
+    result = retry_failed_controller(
+        receipt_path=receipt,
+        profile_path=tmp_path / "profile.json",
+        controller_script=tmp_path / "hpc" / "controller.slurm",
+        log_root=tmp_path / "logs",
+        simnibs_module="SimNIBS/4.6.0-foss-2025b",
+        python_bin="python",
+        completed_wave_key="initial_remesh",
+        failed_controller_job_id="103",
+        command_runner=runner,
+    )
+
+    assert result["controller_job_id"] == "104"
+    assert result["retry_stage"] == "controller_retry_001_after_initial_remesh"
+    assert not any(value.startswith("--dependency=") for value in commands[0])
+    rows = read_submission_receipt(receipt)
+    assert rows["controller_after_initial_remesh"].job_id == "103"
+    assert rows["controller_retry_001_after_initial_remesh"].job_id == "104"
 
 
 def test_attach_wave_controller_refuses_duplicate_controller(tmp_path: Path) -> None:

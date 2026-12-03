@@ -9,6 +9,8 @@ import pytest
 
 from ti_current_repair.repeatability_v2.campaign_validation import (
     expected_task_identities,
+    stage_task_identities,
+    validate_stage_outputs,
     validate_completed_campaign,
 )
 from ti_current_repair.repeatability_v2.execution import SimulationTask
@@ -352,3 +354,44 @@ def test_completed_campaign_validator_fails_on_missing_qc(tmp_path: Path) -> Non
 
     with pytest.raises(FileNotFoundError, match="QC receipt"):
         validate_completed_campaign(profile, expected_tasks=(task,))
+
+
+def test_stage_task_identities_match_exact_release_scopes(tmp_path: Path) -> None:
+    profile = OperationalProfile.from_mapping(_profile(tmp_path))
+
+    assert len(stage_task_identities(profile, "left_remesh")) == 400
+    assert len(stage_task_identities(profile, "right_remesh")) == 400
+    assert len(stage_task_identities(profile, "remesh_extract")) == 800
+    assert len(stage_task_identities(profile, "left_fixed")) == 400
+    assert len(stage_task_identities(profile, "right_fixed")) == 400
+    assert len(stage_task_identities(profile, "final_extract")) == 800
+    first_qc = stage_task_identities(profile, "derived_qc_0000_0799")
+    second_qc = stage_task_identities(profile, "derived_qc_0800_1599")
+    assert len(first_qc) == len(second_qc) == 800
+    assert set(first_qc).isdisjoint(second_qc)
+    assert set(first_qc) | set(second_qc) == set(expected_task_identities(profile))
+
+
+def test_scaffold_stage_validation_accepts_exact_subjects_and_rejects_missing(
+    tmp_path: Path,
+) -> None:
+    profile = OperationalProfile.from_mapping(_profile(tmp_path))
+    for subject in profile.study_config.subjects:
+        _write_scaffold(profile, subject)
+
+    result = validate_stage_outputs(profile, "subject_scaffolds")
+
+    assert result == {
+        "status": "complete",
+        "stage": "subject_scaffolds",
+        "artifacts": 10,
+    }
+    missing = (
+        profile.cache_root
+        / "_subject_scaffolds"
+        / profile.study_config.subjects[-1]
+        / "scaffold_manifest.json"
+    )
+    missing.unlink()
+    with pytest.raises(FileNotFoundError, match="scaffold"):
+        validate_stage_outputs(profile, "subject_scaffolds")

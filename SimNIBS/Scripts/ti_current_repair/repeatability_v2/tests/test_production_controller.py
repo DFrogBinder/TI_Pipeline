@@ -10,11 +10,16 @@ from ti_current_repair.repeatability_v2.orchestration import (
     build_production_stage_plan,
 )
 from ti_current_repair.repeatability_v2.production_controller import (
+    advance_controller,
     append_receipt_row,
     build_production_wave_plan,
     initialize_submission_receipt,
     read_submission_receipt,
     submit_wave,
+)
+from ti_current_repair.repeatability_v2.profile import OperationalProfile
+from ti_current_repair.repeatability_v2.tests.test_campaign_validation import (
+    _profile,
 )
 
 
@@ -207,3 +212,62 @@ def test_submit_wave_rejects_invalid_job_id_and_records_failure(
 
     assert read_submission_receipt(receipt) == {}
     assert len(list(tmp_path.glob("*.failure-*.json"))) == 1
+
+
+def test_advance_controller_validates_active_first_wave_before_release(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    profile = OperationalProfile.from_mapping(_profile(tmp_path))
+    receipt = tmp_path / "submitted_job_ids.tsv"
+    receipt.write_text(
+        "stage\tjob_id\tdependency\n"
+        "subject_scaffolds\t100\t\n"
+        "left_remesh\t101\tafterok:100\n"
+        "right_remesh\t102\tafterok:100\n",
+        encoding="utf-8",
+    )
+    validated: list[str] = []
+    released: list[str] = []
+    monkeypatch.setattr(
+        "ti_current_repair.repeatability_v2.production_controller.validate_stage_outputs",
+        lambda _profile, stage: validated.append(stage)
+        or {"status": "complete", "stage": stage},
+    )
+
+    result = advance_controller(
+        profile=profile,
+        completed_wave_key="initial_remesh",
+        receipt_path=receipt,
+        release_wave=lambda wave: released.append(wave.key) or {"job": "200"},
+    )
+
+    assert validated == ["subject_scaffolds", "left_remesh", "right_remesh"]
+    assert released == ["remesh_extraction"]
+    assert result["released_wave"] == "remesh_extraction"
+
+
+def test_advance_controller_refuses_already_released_next_wave(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    profile = OperationalProfile.from_mapping(_profile(tmp_path))
+    receipt = tmp_path / "submitted_job_ids.tsv"
+    receipt.write_text(
+        "stage\tjob_id\tdependency\n"
+        "subject_scaffolds\t100\t\n"
+        "left_remesh\t101\tafterok:100\n"
+        "right_remesh\t102\tafterok:100\n"
+        "remesh_extract\t200\t\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        "ti_current_repair.repeatability_v2.production_controller.validate_stage_outputs",
+        lambda _profile, stage: {"status": "complete", "stage": stage},
+    )
+
+    with pytest.raises(ValueError, match="already released"):
+        advance_controller(
+            profile=profile,
+            completed_wave_key="initial_remesh",
+            receipt_path=receipt,
+            release_wave=lambda wave: pytest.fail(f"released {wave.key}"),
+        )

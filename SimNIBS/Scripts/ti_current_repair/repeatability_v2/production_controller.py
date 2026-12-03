@@ -12,7 +12,9 @@ import re
 import subprocess
 from typing import Callable
 
+from .campaign_validation import validate_stage_outputs
 from .hpc import build_sbatch_command
+from .profile import OperationalProfile
 from .orchestration import StageSpec, build_production_stage_plan
 
 
@@ -340,3 +342,48 @@ def submit_wave(
         )
         raise
     return accepted
+
+
+def advance_controller(
+    *,
+    profile: OperationalProfile,
+    completed_wave_key: str,
+    receipt_path: Path,
+    release_wave: Callable[[WaveSpec], object],
+) -> dict[str, object]:
+    """Validate one completed wave and release exactly its successor."""
+
+    waves = build_production_wave_plan()
+    by_key = {wave.key: index for index, wave in enumerate(waves)}
+    if completed_wave_key not in by_key:
+        raise ValueError(f"Unknown completed wave: {completed_wave_key}")
+    index = by_key[completed_wave_key]
+    completed = waves[index]
+    rows = read_submission_receipt(receipt_path)
+    missing = [job.receipt_key for job in completed.jobs if job.receipt_key not in rows]
+    if missing:
+        raise ValueError(
+            f"Completed wave {completed.key} lacks receipt stages: {missing}"
+        )
+    validations = [
+        validate_stage_outputs(profile, job.receipt_key) for job in completed.jobs
+    ]
+    if index + 1 == len(waves):
+        return {
+            "status": "complete",
+            "validated_wave": completed.key,
+            "released_wave": None,
+            "validations": validations,
+        }
+    following = waves[index + 1]
+    duplicate = [job.receipt_key for job in following.jobs if job.receipt_key in rows]
+    if duplicate:
+        raise ValueError(f"Next wave is already released: {duplicate}")
+    release = release_wave(following)
+    return {
+        "status": "released",
+        "validated_wave": completed.key,
+        "released_wave": following.key,
+        "validations": validations,
+        "release": release,
+    }

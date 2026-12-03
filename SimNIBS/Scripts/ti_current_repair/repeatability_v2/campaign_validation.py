@@ -45,6 +45,45 @@ def expected_task_identities(profile: OperationalProfile) -> tuple[SimulationTas
     )
 
 
+def _cell_tasks(
+    profile: OperationalProfile, *, target: str, condition: str
+) -> tuple[SimulationTask, ...]:
+    return tuple(
+        SimulationTask(subject, target, condition, repeat)
+        for subject in profile.study_config.subjects
+        for repeat in range(1, profile.study_config.repeat_count + 1)
+    )
+
+
+def stage_task_identities(
+    profile: OperationalProfile, stage: str
+) -> tuple[SimulationTask, ...]:
+    """Return the exact scientific tasks covered by one receipt stage."""
+
+    blocks = {
+        "left_remesh": ("left_hippocampus", "remesh"),
+        "right_remesh": ("right_m1", "remesh"),
+        "left_fixed": ("left_hippocampus", "fixed_mesh"),
+        "right_fixed": ("right_m1", "fixed_mesh"),
+    }
+    if stage in blocks:
+        target, condition = blocks[stage]
+        return _cell_tasks(profile, target=target, condition=condition)
+    if stage == "remesh_extract":
+        return _cell_tasks(
+            profile, target="left_hippocampus", condition="remesh"
+        ) + _cell_tasks(profile, target="right_m1", condition="remesh")
+    if stage == "final_extract":
+        return _cell_tasks(
+            profile, target="left_hippocampus", condition="fixed_mesh"
+        ) + _cell_tasks(profile, target="right_m1", condition="fixed_mesh")
+    if stage == "derived_qc_0000_0799":
+        return stage_task_identities(profile, "remesh_extract")
+    if stage == "derived_qc_0800_1599":
+        return stage_task_identities(profile, "final_extract")
+    raise ValueError(f"Receipt stage has no simulation-task scope: {stage}")
+
+
 def _task_root(profile: OperationalProfile, task: SimulationTask) -> Path:
     return (
         profile.output_root
@@ -248,6 +287,9 @@ def _validate_task(
     cache_contract: tuple[Path, dict[str, object]] | None,
     scaffold_contract: tuple[Path, dict[str, object]],
     seen_outputs: set[Path],
+    *,
+    require_metrics: bool = True,
+    require_qc: bool = True,
 ) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
     root = _task_root(profile, task)
     manifest_path = root / "task_manifest.json"
@@ -370,43 +412,110 @@ def _validate_task(
             for pair in ("1", "2")
         }
 
-    metrics_root = root / "_native_metrics"
     metric_rows: list[dict[str, str]] = []
-    for outcome in OUTCOMES:
-        row = _one_csv_row(
-            metrics_root / TABLE_BY_OUTCOME[outcome], f"{outcome} metric table"
-        )
-        if not _identity_matches(row, task) or row.get("outcome_mode") != outcome:
-            raise ValueError(f"Metric identity differs for {task}: {outcome}")
-        assert_authoritative_metric_row(row)
-        source_candidate = Path(str(row["source_msh_path"]))
-        if source_candidate.is_symlink():
-            raise ValueError(f"Metric source is missing or unsafe: {source_candidate}")
-        source = source_candidate.resolve(strict=True)
-        if not source.is_file():
-            raise ValueError(f"Metric source is missing or unsafe: {source}")
-        if row.get("source_msh_sha256") != output_hashes.get(source):
-            raise ValueError(f"Metric source hash provenance differs: {source}")
-        metric_rows.append(row)
+    geometry_rows: list[dict[str, str]] = []
+    if require_metrics:
+        metrics_root = root / "_native_metrics"
+        for outcome in OUTCOMES:
+            row = _one_csv_row(
+                metrics_root / TABLE_BY_OUTCOME[outcome], f"{outcome} metric table"
+            )
+            if not _identity_matches(row, task) or row.get("outcome_mode") != outcome:
+                raise ValueError(f"Metric identity differs for {task}: {outcome}")
+            assert_authoritative_metric_row(row)
+            source_candidate = Path(str(row["source_msh_path"]))
+            if source_candidate.is_symlink():
+                raise ValueError(
+                    f"Metric source is missing or unsafe: {source_candidate}"
+                )
+            source = source_candidate.resolve(strict=True)
+            if not source.is_file():
+                raise ValueError(f"Metric source is missing or unsafe: {source}")
+            if row.get("source_msh_sha256") != output_hashes.get(source):
+                raise ValueError(f"Metric source hash provenance differs: {source}")
+            metric_rows.append(row)
 
-    geometry_rows = _two_csv_rows(metrics_root / "geometry_audit.csv", "geometry audit")
-    observed_pairs: set[int] = set()
-    for row in geometry_rows:
-        if not _identity_matches(row, task):
-            raise ValueError(f"Geometry row identity differs for {task}")
-        pair = int(row.get("pair", -1))
-        if pair not in (1, 2) or pair in observed_pairs:
-            raise ValueError(f"Geometry audit pair coverage differs for {task}")
-        observed_pairs.add(pair)
-        if row.get("geometry_sha256") != str(geometry[str(pair)]):
-            raise ValueError(f"Geometry audit hash differs for {task} pair {pair}")
-        if (
-            Path(str(row.get("geometry_path", ""))).resolve(strict=True)
-            != geometry_paths[str(pair)]
-        ):
-            raise ValueError(f"Geometry audit path differs for {task} pair {pair}")
-    _validate_qc(root)
+        geometry_rows = _two_csv_rows(
+            metrics_root / "geometry_audit.csv", "geometry audit"
+        )
+        observed_pairs: set[int] = set()
+        for row in geometry_rows:
+            if not _identity_matches(row, task):
+                raise ValueError(f"Geometry row identity differs for {task}")
+            pair = int(row.get("pair", -1))
+            if pair not in (1, 2) or pair in observed_pairs:
+                raise ValueError(f"Geometry audit pair coverage differs for {task}")
+            observed_pairs.add(pair)
+            if row.get("geometry_sha256") != str(geometry[str(pair)]):
+                raise ValueError(f"Geometry audit hash differs for {task} pair {pair}")
+            if (
+                Path(str(row.get("geometry_path", ""))).resolve(strict=True)
+                != geometry_paths[str(pair)]
+            ):
+                raise ValueError(f"Geometry audit path differs for {task} pair {pair}")
+    if require_qc:
+        _validate_qc(root)
     return metric_rows, geometry_rows
+
+
+def validate_stage_outputs(
+    profile: OperationalProfile, stage: str
+) -> dict[str, object]:
+    """Fail closed unless every artifact expected for one receipt stage is ready."""
+
+    if stage == "subject_scaffolds":
+        for subject in profile.study_config.subjects:
+            _validate_scaffold(profile, subject)
+        return {"status": "complete", "stage": stage, "artifacts": 10}
+    if stage == "cache":
+        cells = [
+            (subject, target)
+            for subject in profile.study_config.subjects
+            for target in profile.study_config.targets
+        ]
+        for subject, target in cells:
+            _validate_cache(profile, subject, target)
+        return {"status": "complete", "stage": stage, "artifacts": len(cells)}
+    if stage == "final_validation":
+        receipt = validate_completed_campaign(profile)
+        return {
+            "status": "complete",
+            "stage": stage,
+            "artifacts": int(receipt["tasks"]),
+        }
+
+    tasks = stage_task_identities(profile, stage)
+    needs_metrics = stage in {
+        "remesh_extract",
+        "final_extract",
+        "derived_qc_0000_0799",
+        "derived_qc_0800_1599",
+    }
+    needs_qc = stage.startswith("derived_qc_")
+    fixed_cells = sorted(
+        {
+            (task.subject, task.target)
+            for task in tasks
+            if task.condition == "fixed_mesh"
+        }
+    )
+    caches = {cell: _validate_cache(profile, *cell) for cell in fixed_cells}
+    scaffolds = {
+        subject: _validate_scaffold(profile, subject)
+        for subject in sorted({task.subject for task in tasks})
+    }
+    seen_outputs: set[Path] = set()
+    for task in tasks:
+        _validate_task(
+            profile,
+            task,
+            caches.get((task.subject, task.target)),
+            scaffolds[task.subject],
+            seen_outputs,
+            require_metrics=needs_metrics,
+            require_qc=needs_qc,
+        )
+    return {"status": "complete", "stage": stage, "artifacts": len(tasks)}
 
 
 def validate_completed_campaign(

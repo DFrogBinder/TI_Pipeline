@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import os
 import subprocess
 
 from ti_current_repair.repeatability_v2.cli import build_parser
@@ -75,6 +76,8 @@ def test_hpc_shell_scripts_parse_and_do_not_name_simnibs401() -> None:
     assert subprocess.run(["bash", "-n", str(submit)], check=False).returncode == 0
     assert subprocess.run(["bash", "-n", str(worker)], check=False).returncode == 0
     assert controller.is_file()
+    assert os.access(submit, os.X_OK)
+    assert os.access(controller, os.X_OK)
     assert subprocess.run(["bash", "-n", str(controller)], check=False).returncode == 0
     assert "4.0.1" not in submit.read_text(encoding="utf-8")
     assert "4.0.1" not in worker.read_text(encoding="utf-8")

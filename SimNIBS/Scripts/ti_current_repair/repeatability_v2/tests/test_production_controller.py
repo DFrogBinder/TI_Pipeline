@@ -17,6 +17,7 @@ from ti_current_repair.repeatability_v2.production_controller import (
     build_production_wave_plan,
     initialize_submission_receipt,
     read_submission_receipt,
+    release_wave_with_controller,
     submit_wave,
 )
 from ti_current_repair.repeatability_v2.profile import OperationalProfile
@@ -404,3 +405,75 @@ def test_attach_wave_controller_records_submission_failure(tmp_path: Path) -> No
     failures = list(tmp_path.glob("submitted_job_ids.initial_remesh.failure-*.json"))
     assert len(failures) == 1
     assert "controller QOS failure" in failures[0].read_text(encoding="utf-8")
+
+
+def test_full_controller_chain_dry_run_releases_every_stage_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    profile = OperationalProfile.from_mapping(_profile(tmp_path))
+    profile_path = tmp_path / "profile.json"
+    receipt = tmp_path / "submitted_job_ids.tsv"
+    initialize_submission_receipt(receipt)
+    commands: list[list[str]] = []
+
+    def runner(
+        command: list[str], **_: object
+    ) -> subprocess.CompletedProcess[str]:
+        commands.append(command)
+        return subprocess.CompletedProcess(
+            command, 0, stdout=f"{1000 + len(commands)}\n"
+        )
+
+    monkeypatch.setattr(
+        "ti_current_repair.repeatability_v2.production_controller.validate_stage_outputs",
+        lambda _profile, stage: {"status": "complete", "stage": stage},
+    )
+    waves = build_production_wave_plan()
+
+    release_wave_with_controller(
+        wave=waves[0],
+        receipt_path=receipt,
+        profile_path=profile_path,
+        worker_script=tmp_path / "worker.slurm",
+        controller_script=tmp_path / "controller.slurm",
+        log_root=tmp_path / "logs",
+        simnibs_module="SimNIBS/4.6.0-foss-2025b",
+        python_bin="python",
+        command_runner=runner,
+    )
+    for completed in waves[:-1]:
+        advance_controller(
+            profile=profile,
+            completed_wave_key=completed.key,
+            receipt_path=receipt,
+            release_wave=lambda wave: release_wave_with_controller(
+                wave=wave,
+                receipt_path=receipt,
+                profile_path=profile_path,
+                worker_script=tmp_path / "worker.slurm",
+                controller_script=tmp_path / "controller.slurm",
+                log_root=tmp_path / "logs",
+                simnibs_module="SimNIBS/4.6.0-foss-2025b",
+                python_bin="python",
+                command_runner=runner,
+            ),
+        )
+
+    rows = read_submission_receipt(receipt)
+    expected_worker_keys = {
+        job.receipt_key for wave in waves for job in wave.jobs
+    }
+    expected_controller_keys = {
+        f"controller_after_{wave.key}" for wave in waves if wave.attach_controller
+    }
+    assert set(rows) == expected_worker_keys | expected_controller_keys
+    assert len(commands) == len(expected_worker_keys) + len(expected_controller_keys)
+    worker_arrays = [
+        value
+        for command in commands
+        for value in command
+        if value.startswith("--array=")
+    ]
+    assert "--array=0-799%50" in worker_arrays
+    assert "--array=800-1599%50" in worker_arrays
+    assert "final_validation" in rows

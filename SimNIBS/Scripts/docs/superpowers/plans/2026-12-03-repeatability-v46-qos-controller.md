@@ -113,4 +113,3 @@
 - [ ] Run the full suite, `bash -n`, `shellcheck`, `git diff --check`, and controller dry-run tests.
 - [ ] Review the final diff against every design constraint and record any ruling.
 - [ ] Commit final documentation or regression fixes.
-

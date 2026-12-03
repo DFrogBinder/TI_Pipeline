@@ -66,4 +66,3 @@ The two QC waves both execute the existing `derived_nifti_qc` worker stage. Only
 - Invalid `sbatch --parsable` output stops the release and preserves all prior receipt rows.
 - A submission failure produces an immutable JSON failure record alongside the append-only TSV receipt.
 - Resuming after a failed controller is explicit and refuses to bypass artifact validation.
-

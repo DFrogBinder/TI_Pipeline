@@ -136,7 +136,9 @@ evidence for those 810 tasks. Preserve the original receipt and failed logs.
 `recover-initial-wave` delegates to the existing full `initial-submit` path
 using a new receipt. It resubmits the 10 scaffold, 400 left-remesh and 400
 right-remesh task indices. Existing task functions verify and reuse valid
-manifests, while incomplete tasks create new append-only attempts. The worker
+manifests. Tasks with no stable manifest and a clean task root create new
+append-only attempts; corrupt manifests or unexpected task-root entries stop
+for inspection instead of being overwritten. The worker
 now exits nonzero if Slurm rejects a requeue, so a dependent controller cannot
 treat a missing artifact as successful.
 

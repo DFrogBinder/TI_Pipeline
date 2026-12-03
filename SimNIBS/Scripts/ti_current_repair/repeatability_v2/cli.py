@@ -46,6 +46,9 @@ def build_parser() -> argparse.ArgumentParser:
     probe.add_argument("--required-storage-bytes", required=True, type=int)
     validate = subparsers.add_parser("validate-campaign")
     validate.add_argument("--profile", required=True)
+    recovery = subparsers.add_parser("validate-initial-recovery")
+    recovery.add_argument("--profile", required=True)
+    recovery.add_argument("--previous-receipt", required=True)
     release = subparsers.add_parser("release-gate")
     release.add_argument("--local-validation", required=True)
     release.add_argument("--hpc-pilot", required=True)
@@ -143,6 +146,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         from .campaign_validation import validate_completed_campaign
 
         result = validate_completed_campaign(load_profile(Path(args.profile)))
+    elif args.command == "validate-initial-recovery":
+        from .production_controller import validate_initial_recovery
+
+        result = validate_initial_recovery(
+            profile_path=Path(args.profile),
+            previous_receipt_path=Path(args.previous_receipt),
+        )
     elif args.command == "release-gate":
         result = production_release_gate(
             local_validation=_json(args.local_validation),

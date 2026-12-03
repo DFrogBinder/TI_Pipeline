@@ -10,6 +10,8 @@ set -uo pipefail
 : "${V2_PROFILE:?V2_PROFILE is required}"
 : "${SIMNIBS_MODULE:?SIMNIBS_MODULE is required}"
 : "${EXPECTED_SIMNIBS_VERSION:?EXPECTED_SIMNIBS_VERSION is required}"
+: "${SLURM_ARRAY_JOB_ID:?SLURM_ARRAY_JOB_ID is required}"
+: "${SLURM_ARRAY_TASK_ID:?SLURM_ARRAY_TASK_ID is required}"
 
 if [[ "${EXPECTED_SIMNIBS_VERSION}" != "4.6.0" ]]; then
   echo "Expected SimNIBS 4.6.0, received ${EXPECTED_SIMNIBS_VERSION}" >&2
@@ -45,17 +47,18 @@ python -m ti_current_repair.repeatability_v2 run-stage \
 rc=$?
 
 if [[ ${rc} -ne 0 && ${SLURM_RESTART_COUNT:-0} -lt 1 ]]; then
+  requeue_target="${SLURM_ARRAY_JOB_ID}_${SLURM_ARRAY_TASK_ID}"
   echo "Task failed with ${rc}; requesting the single automatic retry" >&2
-  requeue_output=$(scontrol requeue "${SLURM_JOB_ID}" 2>&1)
+  requeue_output=$(scontrol requeue "${requeue_target}" 2>&1)
   requeue_rc=$?
   if [[ -n "${requeue_output}" ]]; then
     echo "${requeue_output}" >&2
   fi
   if [[ ${requeue_rc} -ne 0 ]]; then
-    echo "Failed to requeue Slurm task ${SLURM_JOB_ID}" >&2
+    echo "Failed to requeue Slurm task ${requeue_target}" >&2
     exit "${requeue_rc}"
   fi
-  echo "Requeue accepted for Slurm task ${SLURM_JOB_ID}" >&2
+  echo "Requeue accepted for Slurm task ${requeue_target}" >&2
   exit 0
 fi
 

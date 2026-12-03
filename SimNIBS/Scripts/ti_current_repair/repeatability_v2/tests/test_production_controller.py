@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import subprocess
+import threading
 
 import pytest
 
@@ -23,6 +25,7 @@ from ti_current_repair.repeatability_v2.production_controller import (
     resume_campaign_submission,
     submit_wave,
 )
+from ti_current_repair.repeatability_v2 import production_controller
 from ti_current_repair.repeatability_v2.profile import OperationalProfile
 from ti_current_repair.repeatability_v2.tests.test_campaign_validation import (
     _profile,
@@ -164,6 +167,90 @@ def test_append_receipt_row_refuses_duplicate_stage(tmp_path: Path) -> None:
             stage="subject_scaffolds",
             job_id="101",
             dependency="",
+        )
+
+
+def test_receipt_initialization_is_atomic_across_concurrent_callers(
+    tmp_path: Path,
+) -> None:
+    receipt = tmp_path / "submitted_job_ids.tsv"
+    barrier = threading.Barrier(2)
+
+    def initialize() -> str:
+        barrier.wait(timeout=2)
+        try:
+            initialize_submission_receipt(receipt)
+        except ValueError:
+            return "rejected"
+        return "created"
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        outcomes = sorted(executor.map(lambda _: initialize(), range(2)))
+
+    assert outcomes == ["created", "rejected"]
+    assert receipt.read_text(encoding="utf-8") == "stage\tjob_id\tdependency\n"
+
+
+def test_initial_recovery_validation_binds_profile_and_previous_receipt(
+    tmp_path: Path,
+) -> None:
+    profile_path = tmp_path / "campaign" / "operational_profile.json"
+    profile_path.parent.mkdir()
+    payload = _profile(tmp_path)
+    Path(str(payload["output_root"])).mkdir()
+    Path(str(payload["cache_root"])).mkdir()
+    subject = payload["study_config"]["subjects"][0]
+    target = payload["study_config"]["targets"][0]
+    (Path(str(payload["cache_root"])) / "_subject_scaffolds" / subject / "attempts").mkdir(
+        parents=True
+    )
+    (Path(str(payload["output_root"])) / subject / target / "remesh").mkdir(
+        parents=True
+    )
+    profile_path.write_text(__import__("json").dumps(payload), encoding="utf-8")
+    receipt = profile_path.parent / "submitted_job_ids.tsv"
+    receipt.write_text(
+        "stage\tjob_id\tdependency\n"
+        "subject_scaffolds\t100\t\n"
+        "left_remesh\t101\tafterok:100\n"
+        "right_remesh\t102\tafterok:100\n",
+        encoding="utf-8",
+    )
+
+    result = production_controller.validate_initial_recovery(
+        profile_path=profile_path,
+        previous_receipt_path=receipt,
+    )
+
+    assert result == {
+        "status": "ready",
+        "profile": str(profile_path.resolve()),
+        "previous_receipt": str(receipt.resolve()),
+        "initial_wave_receipt_stages": [
+            "subject_scaffolds",
+            "left_remesh",
+            "right_remesh",
+        ],
+        "output_root": str(Path(str(payload["output_root"])).resolve()),
+        "cache_root": str(Path(str(payload["cache_root"])).resolve()),
+    }
+
+
+def test_initial_recovery_validation_rejects_unrelated_regular_file(
+    tmp_path: Path,
+) -> None:
+    profile_path = tmp_path / "operational_profile.json"
+    payload = _profile(tmp_path)
+    Path(str(payload["output_root"])).mkdir()
+    Path(str(payload["cache_root"])).mkdir()
+    profile_path.write_text(__import__("json").dumps(payload), encoding="utf-8")
+    unrelated = tmp_path / "README.md"
+    unrelated.write_text("not a receipt\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="receipt header"):
+        production_controller.validate_initial_recovery(
+            profile_path=profile_path,
+            previous_receipt_path=unrelated,
         )
 
 

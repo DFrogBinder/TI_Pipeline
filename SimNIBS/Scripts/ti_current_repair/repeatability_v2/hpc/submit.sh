@@ -7,6 +7,7 @@ SCRIPTS_DIR=$(cd "${PACKAGE_DIR}/../.." && pwd)
 PYTHON_BIN=${PYTHON_BIN:-python}
 ACTION=${1:-preflight}
 RECEIPT_WAS_EXPLICIT=${V2_SUBMISSION_RECEIPT+x}
+EXPLICIT_RECEIPT_VALUE=${V2_SUBMISSION_RECEIPT-}
 V2_LOG_ROOT=${V2_LOG_ROOT:-${SCRIPTS_DIR}/logs}
 V2_SUBMISSION_RECEIPT=${V2_SUBMISSION_RECEIPT:-${V2_LOG_ROOT}/submitted_job_ids.tsv}
 
@@ -110,8 +111,8 @@ case "${ACTION}" in
       --failed-controller-job-id "${V2_FAILED_CONTROLLER_JOB_ID}"
     ;;
   recover-initial-wave)
-    if [[ -z "${RECEIPT_WAS_EXPLICIT}" ]]; then
-      echo "Set V2_SUBMISSION_RECEIPT explicitly to a new recovery receipt" >&2
+    if [[ -z "${RECEIPT_WAS_EXPLICIT}" || -z "${EXPLICIT_RECEIPT_VALUE}" ]]; then
+      echo "Set V2_SUBMISSION_RECEIPT explicitly to a non-empty new recovery receipt" >&2
       exit 2
     fi
     : "${V2_PREVIOUS_SUBMISSION_RECEIPT:?Set the immutable failed submission receipt explicitly}"
@@ -132,6 +133,9 @@ case "${ACTION}" in
       echo "Recovery receipt already exists: ${V2_SUBMISSION_RECEIPT}" >&2
       exit 2
     fi
+    "${PYTHON_BIN}" -m ti_current_repair.repeatability_v2 validate-initial-recovery \
+      --profile "${V2_PROFILE}" \
+      --previous-receipt "${V2_PREVIOUS_SUBMISSION_RECEIPT}"
     mkdir -p "${V2_LOG_ROOT}"
     printf '%s\n' \
       "Scope:" \

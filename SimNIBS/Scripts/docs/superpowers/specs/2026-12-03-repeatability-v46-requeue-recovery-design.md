@@ -32,9 +32,9 @@ Resume the full ten-subject SimNIBS 4.6 repeatability campaign without replacing
 
 ## Behaviour
 
-When a worker command fails on its first attempt, the worker requests its single allowed Slurm requeue. It exits successfully only if Slurm accepts that request. If `scontrol requeue` fails, the worker emits the scheduler error and exits nonzero, preventing `afterok` controllers from treating missing artifacts as complete.
+When a worker command fails on its first attempt, the worker requests its single allowed Slurm requeue using the exact array-element identifier (`SLURM_ARRAY_JOB_ID_SLURM_ARRAY_TASK_ID`). It exits successfully only if Slurm accepts that request. If `scontrol requeue` fails, the worker emits the scheduler error and exits nonzero, preventing `afterok` controllers from treating missing artifacts as complete.
 
-Recovery uses the existing full initial wave through a narrow `recover-initial-wave` wrapper: 10 scaffold tasks plus 400 left-remesh and 400 right-remesh tasks, with a validation controller. The wrapper requires the old immutable receipt, a distinct new receipt path and an explicit full-scope confirmation token, then delegates to the existing `initial-submit` implementation. Valid outputs are verified and reused; incomplete tasks create new append-only attempts. The original receipt and failed controller logs remain unchanged.
+Recovery uses the existing full initial wave through a narrow `recover-initial-wave` wrapper: 10 scaffold tasks plus 400 left-remesh and 400 right-remesh tasks, with a validation controller. The wrapper requires the old immutable receipt, a distinct new receipt path and an explicit full-scope confirmation token. Before delegation, it verifies the old receipt schema and required initial-wave stages, binds the receipt to the operational profile's campaign directory and checks for existing campaign-attempt evidence. The new receipt is reserved atomically before any job is submitted, so concurrent launchers cannot both pass the existence check. Valid outputs are verified and reused. Tasks with missing stable manifests and clean task roots create new append-only attempts; corrupt manifests or unexpected entries fail closed. The original receipt and failed controller logs remain unchanged.
 
 ## Non-goals
 
@@ -47,6 +47,7 @@ Recovery uses the existing full initial wave through a narrow `recover-initial-w
 
 - An integration-style shell test must demonstrate that a failed `scontrol requeue` produces a nonzero worker exit.
 - A companion test must preserve the successful-requeue exit behaviour.
+- The requeue tests must verify the exact array-element identifier and never a whole-array placeholder.
 - A launcher test must prove recovery delegates to `initial-submit`, requires distinct old/new receipts and refuses an existing new receipt.
+- Concurrent receipt initialization and old-receipt campaign binding must fail closed.
 - Existing repeatability-v2 tests, `bash -n`, ShellCheck when available, and diff review must pass.
-

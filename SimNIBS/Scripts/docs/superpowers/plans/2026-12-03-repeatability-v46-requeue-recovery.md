@@ -95,4 +95,3 @@ Expected: PASS.
 - [ ] **Step 6: Commit**
 
 Commit documentation separately if Task 1 was already committed.
-

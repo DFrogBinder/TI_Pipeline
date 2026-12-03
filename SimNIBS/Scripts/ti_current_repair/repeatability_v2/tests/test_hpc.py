@@ -32,7 +32,7 @@ def _fake_worker_runtime(
     scontrol = bin_dir / "scontrol"
     scontrol.write_text(
         "#!/bin/sh\n"
-        "echo 'synthetic requeue response' >&2\n"
+        "echo \"synthetic requeue response: $*\" >&2\n"
         f"exit {requeue_exit}\n",
         encoding="utf-8",
     )
@@ -47,6 +47,7 @@ def _fake_worker_runtime(
         "SIMNIBS_MODULE": "SimNIBS/4.6.0-foss-2025b",
         "EXPECTED_SIMNIBS_VERSION": "4.6.0",
         "SLURM_ARRAY_TASK_ID": "0",
+        "SLURM_ARRAY_JOB_ID": "9000",
         "SLURM_JOB_ID": "9001",
         "SLURM_RESTART_COUNT": str(restart_count),
     }
@@ -186,16 +187,16 @@ def test_worker_requeue_rejection_is_a_terminal_failure(tmp_path: Path) -> None:
     result = _run_fake_worker(tmp_path, requeue_exit=1)
 
     assert result.returncode != 0
-    assert "synthetic requeue response" in result.stderr
-    assert "Failed to requeue Slurm task 9001" in result.stderr
+    assert "synthetic requeue response: requeue 9000_0" in result.stderr
+    assert "Failed to requeue Slurm task 9000_0" in result.stderr
 
 
 def test_worker_requeue_acceptance_returns_success(tmp_path: Path) -> None:
     result = _run_fake_worker(tmp_path, requeue_exit=0)
 
     assert result.returncode == 0
-    assert "synthetic requeue response" in result.stderr
-    assert "Requeue accepted for Slurm task 9001" in result.stderr
+    assert "synthetic requeue response: requeue 9000_0" in result.stderr
+    assert "Requeue accepted for Slurm task 9000_0" in result.stderr
 
 
 def test_worker_second_failure_is_terminal_without_another_requeue(
@@ -280,6 +281,38 @@ def test_recover_initial_wave_refuses_existing_new_receipt(tmp_path: Path) -> No
 
     assert result.returncode != 0
     assert "Recovery receipt already exists" in result.stderr
+    assert not capture.exists()
+
+
+def test_recover_initial_wave_refuses_empty_new_receipt(tmp_path: Path) -> None:
+    package = Path(__file__).resolve().parents[1]
+    submit = package / "hpc" / "submit.sh"
+    python, capture = _fake_submit_python(tmp_path)
+    previous_receipt = tmp_path / "submitted_job_ids.failed.tsv"
+    previous_receipt.write_text("stage\tjob_id\tdependency\n", encoding="utf-8")
+    env = {
+        **os.environ,
+        "PYTHON_BIN": str(python),
+        "LOADEDMODULES": "SimNIBS/4.6.0-foss-2025b",
+        "V2_PROFILE": str(tmp_path / "operational_profile.json"),
+        "V2_LOG_ROOT": str(tmp_path / "logs"),
+        "V2_SUBMISSION_RECEIPT": "",
+        "V2_PREVIOUS_SUBMISSION_RECEIPT": str(previous_receipt),
+        "V2_RECOVERY_CONFIRMATION": "recover-full-initial-wave-810",
+        "SIMNIBS_MODULE": "SimNIBS/4.6.0-foss-2025b",
+        "EXPECTED_SIMNIBS_VERSION": "4.6.0",
+    }
+
+    result = subprocess.run(
+        ["bash", str(submit), "recover-initial-wave"],
+        env=env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+    assert result.returncode != 0
+    assert "non-empty new recovery receipt" in result.stderr
     assert not capture.exists()
 
 

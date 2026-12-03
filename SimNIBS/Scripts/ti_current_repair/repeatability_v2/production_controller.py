@@ -189,12 +189,76 @@ RECEIPT_HEADER = ("stage", "job_id", "dependency")
 
 
 def initialize_submission_receipt(path: Path) -> None:
-    if path.exists() or path.is_symlink():
-        raise ValueError(f"Submission receipt already exists: {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f".{path.name}.tmp-{os.getpid()}")
-    temporary.write_text("\t".join(RECEIPT_HEADER) + "\n", encoding="utf-8")
-    os.replace(temporary, path)
+    try:
+        with path.open("x", encoding="utf-8") as handle:
+            handle.write("\t".join(RECEIPT_HEADER) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+    except FileExistsError as error:
+        raise ValueError(f"Submission receipt already exists: {path}") from error
+
+
+def validate_initial_recovery(
+    *, profile_path: Path, previous_receipt_path: Path
+) -> dict[str, object]:
+    """Bind an initial-wave recovery to an existing campaign and receipt."""
+
+    from .profile import load_profile
+
+    profile_candidate = profile_path.expanduser()
+    receipt_candidate = previous_receipt_path.expanduser()
+    if profile_candidate.is_symlink():
+        raise ValueError(f"Operational profile cannot be a symbolic link: {profile_candidate}")
+    if receipt_candidate.is_symlink():
+        raise ValueError(f"Previous receipt cannot be a symbolic link: {receipt_candidate}")
+    profile_resolved = profile_candidate.resolve(strict=True)
+    receipt_resolved = receipt_candidate.resolve(strict=True)
+    if not profile_resolved.is_file():
+        raise ValueError(f"Operational profile is not a regular file: {profile_resolved}")
+    if not receipt_resolved.is_file():
+        raise ValueError(f"Previous receipt is not a regular file: {receipt_resolved}")
+    if receipt_resolved.parent != profile_resolved.parent:
+        raise ValueError(
+            "Previous receipt and operational profile must share the campaign directory"
+        )
+
+    rows = read_submission_receipt(receipt_resolved)
+    required_stages = ("subject_scaffolds", "left_remesh", "right_remesh")
+    missing = [stage for stage in required_stages if stage not in rows]
+    if missing:
+        raise ValueError(f"Previous receipt lacks initial-wave stages: {missing}")
+
+    profile = load_profile(profile_resolved)
+    for root, label in (
+        (profile.output_root, "output_root"),
+        (profile.cache_root, "cache_root"),
+    ):
+        if root.is_symlink() or not root.is_dir():
+            raise ValueError(f"Recovery {label} is missing or unsafe: {root}")
+
+    scaffold_evidence = any(
+        (profile.cache_root / "_subject_scaffolds" / subject / "attempts").is_dir()
+        for subject in profile.study_config.subjects
+    )
+    remesh_evidence = any(
+        (profile.output_root / subject / target / "remesh").is_dir()
+        for subject in profile.study_config.subjects
+        for target in profile.study_config.targets
+    )
+    if not scaffold_evidence or not remesh_evidence:
+        raise ValueError(
+            "Recovery roots do not contain initial-wave attempt evidence for this profile"
+        )
+
+    return {
+        "status": "ready",
+        "profile": str(profile_resolved),
+        "previous_receipt": str(receipt_resolved),
+        "initial_wave_receipt_stages": list(required_stages),
+        "output_root": str(profile.output_root),
+        "cache_root": str(profile.cache_root),
+    }
 
 
 def _valid_dependency(value: str) -> bool:

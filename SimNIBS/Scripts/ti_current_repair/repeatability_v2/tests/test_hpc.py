@@ -15,6 +15,74 @@ from ti_current_repair.repeatability_v2.orchestration import (
 from ti_current_repair.repeatability_v2.worker import simulation_manifest_path
 
 
+def _fake_worker_runtime(
+    tmp_path: Path, *, requeue_exit: int, restart_count: int = 0
+) -> tuple[Path, dict[str, str]]:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    module = bin_dir / "module"
+    module.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    python = bin_dir / "python"
+    python.write_text(
+        "#!/bin/sh\n"
+        "if [ \"${1:-}\" = \"-c\" ]; then exit 0; fi\n"
+        "exit 7\n",
+        encoding="utf-8",
+    )
+    scontrol = bin_dir / "scontrol"
+    scontrol.write_text(
+        "#!/bin/sh\n"
+        "echo 'synthetic requeue response' >&2\n"
+        f"exit {requeue_exit}\n",
+        encoding="utf-8",
+    )
+    for executable in (module, python, scontrol):
+        executable.chmod(0o755)
+    env = {
+        **os.environ,
+        "HOME": str(tmp_path),
+        "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+        "V2_STAGE": "subject_scaffold_preparation",
+        "V2_PROFILE": str(tmp_path / "profile.json"),
+        "SIMNIBS_MODULE": "SimNIBS/4.6.0-foss-2025b",
+        "EXPECTED_SIMNIBS_VERSION": "4.6.0",
+        "SLURM_ARRAY_TASK_ID": "0",
+        "SLURM_JOB_ID": "9001",
+        "SLURM_RESTART_COUNT": str(restart_count),
+    }
+    return bin_dir, env
+
+
+def _run_fake_worker(
+    tmp_path: Path, *, requeue_exit: int, restart_count: int = 0
+) -> subprocess.CompletedProcess[str]:
+    _, env = _fake_worker_runtime(
+        tmp_path, requeue_exit=requeue_exit, restart_count=restart_count
+    )
+    worker = Path(__file__).resolve().parents[1] / "hpc" / "worker.slurm"
+    return subprocess.run(
+        ["bash", str(worker)],
+        env=env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+
+def _fake_submit_python(tmp_path: Path) -> tuple[Path, Path]:
+    capture = tmp_path / "python-arguments.txt"
+    python = tmp_path / "fake-python"
+    python.write_text(
+        "#!/bin/sh\n"
+        "if [ \"${1:-}\" = \"-c\" ]; then exit 0; fi\n"
+        f"printf '%s\\n' \"$@\" > '{capture}'\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    python.chmod(0o755)
+    return python, capture
+
+
 def test_task_mapping_covers_exact_full_scope() -> None:
     left_first = task_for_stage("left_hippocampus_remesh", 0)
     left_last = task_for_stage("left_hippocampus_remesh", 399)
@@ -112,6 +180,107 @@ def test_hpc_shell_scripts_parse_and_do_not_name_simnibs401() -> None:
     assert "V2_WORKER_SCRIPT" in controller_text
     assert "V2_CONTROLLER_SCRIPT" in controller_text
     assert "BASH_SOURCE" not in controller_text
+
+
+def test_worker_requeue_rejection_is_a_terminal_failure(tmp_path: Path) -> None:
+    result = _run_fake_worker(tmp_path, requeue_exit=1)
+
+    assert result.returncode != 0
+    assert "synthetic requeue response" in result.stderr
+    assert "Failed to requeue Slurm task 9001" in result.stderr
+
+
+def test_worker_requeue_acceptance_returns_success(tmp_path: Path) -> None:
+    result = _run_fake_worker(tmp_path, requeue_exit=0)
+
+    assert result.returncode == 0
+    assert "synthetic requeue response" in result.stderr
+    assert "Requeue accepted for Slurm task 9001" in result.stderr
+
+
+def test_worker_second_failure_is_terminal_without_another_requeue(
+    tmp_path: Path,
+) -> None:
+    result = _run_fake_worker(tmp_path, requeue_exit=0, restart_count=1)
+
+    assert result.returncode == 7
+    assert "synthetic requeue response" not in result.stderr
+    assert "Terminal failure after bounded retry" in result.stderr
+
+
+def test_recover_initial_wave_delegates_to_existing_initial_submit(
+    tmp_path: Path,
+) -> None:
+    package = Path(__file__).resolve().parents[1]
+    submit = package / "hpc" / "submit.sh"
+    python, capture = _fake_submit_python(tmp_path)
+    previous_receipt = tmp_path / "submitted_job_ids.failed.tsv"
+    previous_receipt.write_text("stage\tjob_id\tdependency\n", encoding="utf-8")
+    recovery_receipt = tmp_path / "submitted_job_ids.recovery.tsv"
+    env = {
+        **os.environ,
+        "PYTHON_BIN": str(python),
+        "LOADEDMODULES": "SimNIBS/4.6.0-foss-2025b",
+        "V2_PROFILE": str(tmp_path / "operational_profile.json"),
+        "V2_LOG_ROOT": str(tmp_path / "logs"),
+        "V2_SUBMISSION_RECEIPT": str(recovery_receipt),
+        "V2_PREVIOUS_SUBMISSION_RECEIPT": str(previous_receipt),
+        "V2_RECOVERY_CONFIRMATION": "recover-full-initial-wave-810",
+        "SIMNIBS_MODULE": "SimNIBS/4.6.0-foss-2025b",
+        "EXPECTED_SIMNIBS_VERSION": "4.6.0",
+    }
+
+    result = subprocess.run(
+        ["bash", str(submit), "recover-initial-wave"],
+        env=env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    arguments = capture.read_text(encoding="utf-8").splitlines()
+    assert arguments[:3] == [
+        "-m",
+        "ti_current_repair.repeatability_v2",
+        "initial-submit",
+    ]
+    assert arguments[arguments.index("--receipt") + 1] == str(recovery_receipt)
+    assert not recovery_receipt.exists()
+
+
+def test_recover_initial_wave_refuses_existing_new_receipt(tmp_path: Path) -> None:
+    package = Path(__file__).resolve().parents[1]
+    submit = package / "hpc" / "submit.sh"
+    python, capture = _fake_submit_python(tmp_path)
+    previous_receipt = tmp_path / "submitted_job_ids.failed.tsv"
+    previous_receipt.write_text("stage\tjob_id\tdependency\n", encoding="utf-8")
+    recovery_receipt = tmp_path / "submitted_job_ids.recovery.tsv"
+    recovery_receipt.write_text("existing\n", encoding="utf-8")
+    env = {
+        **os.environ,
+        "PYTHON_BIN": str(python),
+        "LOADEDMODULES": "SimNIBS/4.6.0-foss-2025b",
+        "V2_PROFILE": str(tmp_path / "operational_profile.json"),
+        "V2_LOG_ROOT": str(tmp_path / "logs"),
+        "V2_SUBMISSION_RECEIPT": str(recovery_receipt),
+        "V2_PREVIOUS_SUBMISSION_RECEIPT": str(previous_receipt),
+        "V2_RECOVERY_CONFIRMATION": "recover-full-initial-wave-810",
+        "SIMNIBS_MODULE": "SimNIBS/4.6.0-foss-2025b",
+        "EXPECTED_SIMNIBS_VERSION": "4.6.0",
+    }
+
+    result = subprocess.run(
+        ["bash", str(submit), "recover-initial-wave"],
+        env=env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+    assert result.returncode != 0
+    assert "Recovery receipt already exists" in result.stderr
+    assert not capture.exists()
 
 
 def test_worker_manifest_path_matches_condition_and_repeat_layout(

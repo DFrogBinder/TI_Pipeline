@@ -126,33 +126,41 @@ the stable manifest. Preflight itself creates no output or cache root and
 submits no job. Every submission, controller and worker independently verifies
 the exact module and imported SimNIBS version.
 
-### Resume the currently completed remesh wave
+### Recover the initial wave after a false-complete worker
 
-The December 2026 eager submission completed the 10 scaffold and 800 remesh
-tasks before the next 800-task array was rejected by the QOS submission cap.
-Do not rerun `submit.sh run` and do not replace its three-row receipt. Set the
-existing receipt and log paths explicitly, then attach the missing controller:
+The December 2026 first wave was reported by Slurm as complete, but fail-closed
+artifact validation found a missing subject scaffold. The original worker did
+not propagate a rejected `scontrol requeue`, so `COMPLETED 0:0` is insufficient
+evidence for those 810 tasks. Preserve the original receipt and failed logs.
+
+`recover-initial-wave` delegates to the existing full `initial-submit` path
+using a new receipt. It resubmits the 10 scaffold, 400 left-remesh and 400
+right-remesh task indices. Existing task functions verify and reuse valid
+manifests, while incomplete tasks create new append-only attempts. The worker
+now exits nonzero if Slurm rejects a requeue, so a dependent controller cannot
+treat a missing artifact as successful.
 
 ```bash
 export V2_PROFILE=/absolute/path/campaign/operational_profile.json
-export V2_SUBMISSION_RECEIPT=/absolute/path/campaign/submitted_job_ids.tsv
+export V2_PREVIOUS_SUBMISSION_RECEIPT=/absolute/path/campaign/submitted_job_ids.tsv
+export V2_SUBMISSION_RECEIPT=/absolute/path/campaign/submitted_job_ids.recovery_001.tsv
 export V2_LOG_ROOT=/absolute/path/campaign/logs
+export V2_RECOVERY_CONFIRMATION=recover-full-initial-wave-810
 export SIMNIBS_MODULE=SimNIBS/4.6.0-foss-2025b
 export EXPECTED_SIMNIBS_VERSION=4.6.0
-bash ti_current_repair/repeatability_v2/hpc/submit.sh resume
+bash ti_current_repair/repeatability_v2/hpc/submit.sh recover-initial-wave
 ```
 
-`resume` is intentionally narrower than `run`: it requires an explicitly
-named, existing, non-symlink receipt and continues only the first incomplete
-wave. For the current three-row receipt it adds exactly one missing controller.
-Because completed Slurm job IDs can age out of the active dependency table,
-this recovery controller is submitted without a stale `afterok` dependency.
-Its first action is still to validate every first-wave artifact before it
-submits the 800 remesh-extraction tasks. Controllers attached to newly released
-waves retain their normal `afterok` dependencies. If a later wave submission is
-interrupted after some jobs have been accepted, the append-only receipt
-identifies the accepted subset; `resume` submits only missing stage keys and
-then restores that wave's controller.
+The new receipt must not already exist and must differ from the immutable
+previous receipt. The submitted scientific scope is not reduced. Once the
+recovered initial wave validates, its dependent controller releases the next
+QOS-safe wave normally.
+
+For later interruptions where the recorded worker artifacts are valid but a
+controller was never attached, `resume` remains narrower than `run`: it uses an
+explicitly named existing receipt, submits only missing stage keys, and restores
+that wave's controller. Recovery controllers for aged-out completed jobs omit
+stale dependencies but still validate every artifact before releasing work.
 
 Controllers receive the absolute pipeline directory plus worker and controller
 script paths through their Slurm environment; they never derive repository

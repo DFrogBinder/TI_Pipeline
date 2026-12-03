@@ -46,7 +46,16 @@ rc=$?
 
 if [[ ${rc} -ne 0 && ${SLURM_RESTART_COUNT:-0} -lt 1 ]]; then
   echo "Task failed with ${rc}; requesting the single automatic retry" >&2
-  scontrol requeue "${SLURM_JOB_ID}"
+  requeue_output=$(scontrol requeue "${SLURM_JOB_ID}" 2>&1)
+  requeue_rc=$?
+  if [[ -n "${requeue_output}" ]]; then
+    echo "${requeue_output}" >&2
+  fi
+  if [[ ${requeue_rc} -ne 0 ]]; then
+    echo "Failed to requeue Slurm task ${SLURM_JOB_ID}" >&2
+    exit "${requeue_rc}"
+  fi
+  echo "Requeue accepted for Slurm task ${SLURM_JOB_ID}" >&2
   exit 0
 fi
 

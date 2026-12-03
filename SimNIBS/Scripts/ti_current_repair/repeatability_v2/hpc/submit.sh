@@ -109,8 +109,50 @@ case "${ACTION}" in
       --completed-wave "${V2_COMPLETED_WAVE}" \
       --failed-controller-job-id "${V2_FAILED_CONTROLLER_JOB_ID}"
     ;;
+  recover-initial-wave)
+    if [[ -z "${RECEIPT_WAS_EXPLICIT}" ]]; then
+      echo "Set V2_SUBMISSION_RECEIPT explicitly to a new recovery receipt" >&2
+      exit 2
+    fi
+    : "${V2_PREVIOUS_SUBMISSION_RECEIPT:?Set the immutable failed submission receipt explicitly}"
+    : "${V2_RECOVERY_CONFIRMATION:?Set V2_RECOVERY_CONFIRMATION=recover-full-initial-wave-810}"
+    if [[ "${V2_RECOVERY_CONFIRMATION}" != "recover-full-initial-wave-810" ]]; then
+      echo "V2_RECOVERY_CONFIRMATION must equal recover-full-initial-wave-810" >&2
+      exit 2
+    fi
+    if [[ ! -f "${V2_PREVIOUS_SUBMISSION_RECEIPT}" || -L "${V2_PREVIOUS_SUBMISSION_RECEIPT}" ]]; then
+      echo "Previous submission receipt is missing or unsafe: ${V2_PREVIOUS_SUBMISSION_RECEIPT}" >&2
+      exit 2
+    fi
+    if [[ "${V2_SUBMISSION_RECEIPT}" == "${V2_PREVIOUS_SUBMISSION_RECEIPT}" ]]; then
+      echo "Recovery receipt must differ from the previous receipt" >&2
+      exit 2
+    fi
+    if [[ -e "${V2_SUBMISSION_RECEIPT}" || -L "${V2_SUBMISSION_RECEIPT}" ]]; then
+      echo "Recovery receipt already exists: ${V2_SUBMISSION_RECEIPT}" >&2
+      exit 2
+    fi
+    mkdir -p "${V2_LOG_ROOT}"
+    printf '%s\n' \
+      "Scope:" \
+      "  campaign: full SimNIBS 4.6 repeatability recovery" \
+      "  subjects: 10" \
+      "  initial-wave tasks: 810 (10 scaffolds, 400 left remesh, 400 right remesh)" \
+      "  arrays: 0-9%10, 0-399%50, 0-399%50" \
+      "  expected initial-wave outputs: 10 scaffold manifests and 800 simulation manifests" \
+      "  valid existing outputs: verified and reused" \
+      "  reduced scope: no"
+    "${PYTHON_BIN}" -m ti_current_repair.repeatability_v2 initial-submit \
+      --profile "${V2_PROFILE}" \
+      --receipt "${V2_SUBMISSION_RECEIPT}" \
+      --log-root "${V2_LOG_ROOT}" \
+      --simnibs-module "${SIMNIBS_MODULE}" \
+      --python-bin "${PYTHON_BIN}" \
+      --worker-script "${SCRIPT_DIR}/worker.slurm" \
+      --controller-script "${SCRIPT_DIR}/controller.slurm"
+    ;;
   *)
-    echo "Usage: submit.sh [preflight|run|resume|retry-controller]" >&2
+    echo "Usage: submit.sh [preflight|run|resume|retry-controller|recover-initial-wave]" >&2
     exit 2
     ;;
 esac

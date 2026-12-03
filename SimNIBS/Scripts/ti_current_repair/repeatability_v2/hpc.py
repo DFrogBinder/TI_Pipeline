@@ -77,13 +77,22 @@ def build_sbatch_command(
     worker_script: Path,
     dependency_job_ids: tuple[str, ...],
     profile: Path,
+    array_start: int = 0,
+    array_end: int | None = None,
 ) -> list[str]:
+    if array_end is None:
+        array_end = stage.task_count - 1
+    if not 0 <= array_start <= array_end < stage.task_count:
+        raise ValueError(
+            f"Array range {array_start}..{array_end} is outside "
+            f"stage {stage.name} scope 0..{stage.task_count - 1}"
+        )
     if not profile.is_absolute():
         profile = profile.resolve()
     command = [
         "sbatch",
         "--parsable",
-        f"--array=0-{stage.task_count - 1}%{stage.concurrency}",
+        f"--array={array_start}-{array_end}%{stage.concurrency}",
         f"--cpus-per-task={stage.cpus}",
         f"--mem={stage.memory_gb}G",
         f"--time={stage.walltime}",

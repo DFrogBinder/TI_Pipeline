@@ -1,13 +1,20 @@
 from __future__ import annotations
 
 from pathlib import Path
+import subprocess
+
+import pytest
 
 from ti_current_repair.repeatability_v2.hpc import build_sbatch_command
 from ti_current_repair.repeatability_v2.orchestration import (
     build_production_stage_plan,
 )
 from ti_current_repair.repeatability_v2.production_controller import (
+    append_receipt_row,
     build_production_wave_plan,
+    initialize_submission_receipt,
+    read_submission_receipt,
+    submit_wave,
 )
 
 
@@ -88,3 +95,115 @@ def test_ranged_sbatch_command_keeps_global_qc_indices(tmp_path: Path) -> None:
         value.startswith("--export=ALL,V2_STAGE=derived_nifti_qc")
         for value in command
     )
+
+
+def test_existing_three_row_receipt_is_read_without_rewriting(tmp_path: Path) -> None:
+    receipt = tmp_path / "submitted_job_ids.tsv"
+    receipt.write_text(
+        "stage\tjob_id\tdependency\n"
+        "subject_scaffolds\t100\t\n"
+        "left_remesh\t101\tafterok:100\n"
+        "right_remesh\t102\tafterok:100\n",
+        encoding="utf-8",
+    )
+    before = receipt.read_bytes()
+
+    rows = read_submission_receipt(receipt)
+
+    assert list(rows) == ["subject_scaffolds", "left_remesh", "right_remesh"]
+    assert rows["right_remesh"].job_id == "102"
+    assert receipt.read_bytes() == before
+
+
+def test_receipt_rejects_duplicate_or_malformed_rows(tmp_path: Path) -> None:
+    receipt = tmp_path / "submitted_job_ids.tsv"
+    receipt.write_text(
+        "stage\tjob_id\tdependency\n"
+        "left_remesh\t101\t\n"
+        "left_remesh\t102\t\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="duplicate"):
+        read_submission_receipt(receipt)
+
+    receipt.write_text(
+        "stage\tjob_id\tdependency\nleft_remesh\tnot-a-job\t\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="job ID"):
+        read_submission_receipt(receipt)
+
+
+def test_append_receipt_row_refuses_duplicate_stage(tmp_path: Path) -> None:
+    receipt = tmp_path / "submitted_job_ids.tsv"
+    initialize_submission_receipt(receipt)
+    append_receipt_row(
+        receipt,
+        stage="subject_scaffolds",
+        job_id="100",
+        dependency="",
+    )
+
+    with pytest.raises(ValueError, match="already recorded"):
+        append_receipt_row(
+            receipt,
+            stage="subject_scaffolds",
+            job_id="101",
+            dependency="",
+        )
+
+
+def test_submit_wave_persists_accepted_jobs_before_later_failure(
+    tmp_path: Path,
+) -> None:
+    receipt = tmp_path / "submitted_job_ids.tsv"
+    initialize_submission_receipt(receipt)
+    wave = build_production_wave_plan()[2]
+    commands: list[list[str]] = []
+
+    def runner(
+        command: list[str], **_: object
+    ) -> subprocess.CompletedProcess[str]:
+        commands.append(command)
+        if len(commands) == 1:
+            return subprocess.CompletedProcess(command, 0, stdout="200;cluster\n")
+        raise subprocess.CalledProcessError(1, command, stderr="QOS rejected")
+
+    with pytest.raises(subprocess.CalledProcessError):
+        submit_wave(
+            wave=wave,
+            receipt_path=receipt,
+            profile=tmp_path / "profile.json",
+            worker_script=tmp_path / "worker.slurm",
+            command_runner=runner,
+        )
+
+    rows = read_submission_receipt(receipt)
+    assert list(rows) == ["cache"]
+    failures = list(tmp_path.glob("submitted_job_ids.fixed_simulation.failure-*.json"))
+    assert len(failures) == 1
+    assert "QOS rejected" in failures[0].read_text(encoding="utf-8")
+
+
+def test_submit_wave_rejects_invalid_job_id_and_records_failure(
+    tmp_path: Path,
+) -> None:
+    receipt = tmp_path / "submitted_job_ids.tsv"
+    initialize_submission_receipt(receipt)
+
+    def runner(
+        command: list[str], **_: object
+    ) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(command, 0, stdout="not-a-job\n")
+
+    with pytest.raises(RuntimeError, match="invalid job ID"):
+        submit_wave(
+            wave=build_production_wave_plan()[1],
+            receipt_path=receipt,
+            profile=tmp_path / "profile.json",
+            worker_script=tmp_path / "worker.slurm",
+            command_runner=runner,
+        )
+
+    assert read_submission_receipt(receipt) == {}
+    assert len(list(tmp_path.glob("*.failure-*.json"))) == 1

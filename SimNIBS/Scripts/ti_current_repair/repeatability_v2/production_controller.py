@@ -2,8 +2,17 @@
 
 from __future__ import annotations
 
+import csv
 from dataclasses import dataclass
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+from typing import Callable
 
+from .hpc import build_sbatch_command
 from .orchestration import StageSpec, build_production_stage_plan
 
 
@@ -40,6 +49,13 @@ class WaveSpec:
     @property
     def submitted_job_slots(self) -> int:
         return sum(job.task_count for job in self.jobs) + int(self.attach_controller)
+
+
+@dataclass(frozen=True)
+class ReceiptRow:
+    stage: str
+    job_id: str
+    dependency: str
 
 
 def _job(
@@ -165,3 +181,162 @@ def build_production_wave_plan() -> tuple[WaveSpec, ...]:
             attach_controller=False,
         ),
     )
+
+
+RECEIPT_HEADER = ("stage", "job_id", "dependency")
+
+
+def initialize_submission_receipt(path: Path) -> None:
+    if path.exists() or path.is_symlink():
+        raise ValueError(f"Submission receipt already exists: {path}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.tmp-{os.getpid()}")
+    temporary.write_text("\t".join(RECEIPT_HEADER) + "\n", encoding="utf-8")
+    os.replace(temporary, path)
+
+
+def _valid_dependency(value: str) -> bool:
+    return value == "" or re.fullmatch(r"afterok:[0-9]+(?::[0-9]+)*", value) is not None
+
+
+def read_submission_receipt(path: Path) -> dict[str, ReceiptRow]:
+    if not path.is_file() or path.is_symlink():
+        raise ValueError(f"Submission receipt is missing or not a regular file: {path}")
+    with path.open("r", encoding="utf-8", newline="") as handle:
+        reader = csv.DictReader(handle, delimiter="\t")
+        if tuple(reader.fieldnames or ()) != RECEIPT_HEADER:
+            raise ValueError(f"Submission receipt header is invalid: {path}")
+        rows: dict[str, ReceiptRow] = {}
+        for line_number, raw in enumerate(reader, start=2):
+            stage = str(raw.get("stage", ""))
+            job_id = str(raw.get("job_id", ""))
+            dependency = str(raw.get("dependency", ""))
+            if not stage:
+                raise ValueError(f"Submission receipt has blank stage at line {line_number}")
+            if stage in rows:
+                raise ValueError(f"Submission receipt has duplicate stage {stage!r}")
+            if not job_id.isdigit():
+                raise ValueError(
+                    f"Submission receipt has invalid job ID at line {line_number}"
+                )
+            if not _valid_dependency(dependency):
+                raise ValueError(
+                    f"Submission receipt has invalid dependency at line {line_number}"
+                )
+            rows[stage] = ReceiptRow(stage, job_id, dependency)
+    return rows
+
+
+def append_receipt_row(
+    path: Path, *, stage: str, job_id: str, dependency: str
+) -> ReceiptRow:
+    rows = read_submission_receipt(path)
+    if not stage:
+        raise ValueError("Receipt stage must be non-empty")
+    if stage in rows:
+        raise ValueError(f"Submission stage is already recorded: {stage}")
+    if not job_id.isdigit():
+        raise ValueError(f"Invalid Slurm job ID: {job_id!r}")
+    if not _valid_dependency(dependency):
+        raise ValueError(f"Invalid Slurm dependency: {dependency!r}")
+    row = ReceiptRow(stage, job_id, dependency)
+    with path.open("a", encoding="utf-8", newline="") as handle:
+        handle.write(f"{stage}\t{job_id}\t{dependency}\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+    return row
+
+
+def _parse_job_id(result: subprocess.CompletedProcess[str]) -> str:
+    value = result.stdout.strip().split(";", maxsplit=1)[0]
+    if not value.isdigit():
+        raise RuntimeError(f"sbatch returned an invalid job ID: {result.stdout!r}")
+    return value
+
+
+def _write_failure(
+    *,
+    receipt_path: Path,
+    wave: WaveSpec,
+    error: Exception,
+    accepted: dict[str, str],
+) -> Path:
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    path = receipt_path.with_name(
+        f"{receipt_path.stem}.{wave.key}.failure-{stamp}.json"
+    )
+    detail = str(error)
+    stderr = getattr(error, "stderr", None)
+    if stderr:
+        detail = f"{detail}\nstderr: {stderr}"
+    payload = {
+        "schema_version": 1,
+        "status": "submission_failed",
+        "wave": wave.key,
+        "accepted_job_ids": accepted,
+        "error": detail,
+        "created_utc": datetime.now(timezone.utc)
+        .replace(microsecond=0)
+        .isoformat(),
+    }
+    temporary = path.with_name(f".{path.name}.tmp-{os.getpid()}")
+    temporary.write_text(
+        json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    os.replace(temporary, path)
+    return path
+
+
+def submit_wave(
+    *,
+    wave: WaveSpec,
+    receipt_path: Path,
+    profile: Path,
+    worker_script: Path,
+    command_runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> dict[str, str]:
+    """Submit one wave and persist every accepted job before continuing."""
+
+    existing = read_submission_receipt(receipt_path)
+    duplicate = [job.receipt_key for job in wave.jobs if job.receipt_key in existing]
+    if duplicate:
+        raise ValueError(f"Wave stages already recorded: {duplicate}")
+    stages = {stage.name: stage for stage in build_production_stage_plan()}
+    accepted: dict[str, str] = {}
+    try:
+        for job in wave.jobs:
+            dependency_ids = tuple(
+                accepted[key] if key in accepted else existing[key].job_id
+                for key in job.depends_on
+            )
+            command = build_sbatch_command(
+                stage=stages[job.worker_stage],
+                worker_script=worker_script,
+                dependency_job_ids=dependency_ids,
+                profile=profile,
+                array_start=job.array_start,
+                array_end=job.array_end,
+            )
+            result = command_runner(
+                command, check=True, capture_output=True, text=True
+            )
+            job_id = _parse_job_id(result)
+            dependency = (
+                "afterok:" + ":".join(dependency_ids) if dependency_ids else ""
+            )
+            append_receipt_row(
+                receipt_path,
+                stage=job.receipt_key,
+                job_id=job_id,
+                dependency=dependency,
+            )
+            accepted[job.receipt_key] = job_id
+    except Exception as error:
+        _write_failure(
+            receipt_path=receipt_path,
+            wave=wave,
+            error=error,
+            accepted=accepted,
+        )
+        raise
+    return accepted

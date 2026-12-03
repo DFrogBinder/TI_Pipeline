@@ -18,6 +18,7 @@ from ti_current_repair.repeatability_v2.production_controller import (
     initialize_submission_receipt,
     read_submission_receipt,
     release_wave_with_controller,
+    resume_campaign_submission,
     submit_wave,
 )
 from ti_current_repair.repeatability_v2.profile import OperationalProfile
@@ -477,3 +478,60 @@ def test_full_controller_chain_dry_run_releases_every_stage_once(
     assert "--array=0-799%50" in worker_arrays
     assert "--array=800-1599%50" in worker_arrays
     assert "final_validation" in rows
+
+
+def test_resume_campaign_continues_partially_submitted_wave(tmp_path: Path) -> None:
+    receipt = tmp_path / "submitted_job_ids.tsv"
+    receipt.write_text(
+        "stage\tjob_id\tdependency\n"
+        "subject_scaffolds\t100\t\n"
+        "left_remesh\t101\tafterok:100\n"
+        "right_remesh\t102\tafterok:100\n"
+        "controller_after_initial_remesh\t103\tafterok:100:101:102\n"
+        "remesh_extract\t200\t\n"
+        "controller_after_remesh_extraction\t201\tafterok:200\n"
+        "cache\t300\t\n",
+        encoding="utf-8",
+    )
+    released: list[str] = []
+
+    result = resume_campaign_submission(
+        receipt_path=receipt,
+        attach_controller=lambda wave: pytest.fail(f"attached {wave.key}"),
+        release_wave=lambda wave: released.append(wave.key) or {"resumed": wave.key},
+    )
+
+    assert released == ["fixed_simulation"]
+    assert result == {
+        "status": "resumed_partial_wave",
+        "wave": "fixed_simulation",
+        "release": {"resumed": "fixed_simulation"},
+    }
+
+
+def test_resume_campaign_attaches_controller_to_completed_initial_wave(
+    tmp_path: Path,
+) -> None:
+    receipt = tmp_path / "submitted_job_ids.tsv"
+    receipt.write_text(
+        "stage\tjob_id\tdependency\n"
+        "subject_scaffolds\t100\t\n"
+        "left_remesh\t101\tafterok:100\n"
+        "right_remesh\t102\tafterok:100\n",
+        encoding="utf-8",
+    )
+    attached: list[str] = []
+
+    result = resume_campaign_submission(
+        receipt_path=receipt,
+        attach_controller=lambda wave: attached.append(wave.key)
+        or {"attached": wave.key},
+        release_wave=lambda wave: pytest.fail(f"released {wave.key}"),
+    )
+
+    assert attached == ["initial_remesh"]
+    assert result == {
+        "status": "attached_missing_controller",
+        "wave": "initial_remesh",
+        "controller": {"attached": "initial_remesh"},
+    }

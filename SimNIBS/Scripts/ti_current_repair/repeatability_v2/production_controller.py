@@ -358,6 +358,13 @@ def _controller_receipt_key(wave: WaveSpec) -> str:
     return f"controller_after_{wave.key}"
 
 
+def _wave_receipt_keys(wave: WaveSpec) -> tuple[str, ...]:
+    keys = tuple(job.receipt_key for job in wave.jobs)
+    if wave.attach_controller:
+        return (*keys, _controller_receipt_key(wave))
+    return keys
+
+
 def build_controller_command(
     *,
     wave: WaveSpec,
@@ -486,6 +493,66 @@ def attach_missing_controller(
         python_bin=python_bin,
         command_runner=command_runner,
     )
+
+
+def resume_campaign_submission(
+    *,
+    receipt_path: Path,
+    attach_controller: Callable[[WaveSpec], object],
+    release_wave: Callable[[WaveSpec], object],
+) -> dict[str, object]:
+    """Resume the first incomplete wave without duplicating recorded stages."""
+
+    rows = read_submission_receipt(receipt_path)
+    waves = build_production_wave_plan()
+    allowed = {key for wave in waves for key in _wave_receipt_keys(wave)}
+    unknown = sorted(set(rows) - allowed)
+    if unknown:
+        raise ValueError(f"Submission receipt has unknown stage keys: {unknown}")
+
+    for index, wave in enumerate(waves):
+        present = [job.receipt_key in rows for job in wave.jobs]
+        later_keys = {
+            key for later in waves[index + 1 :] for key in _wave_receipt_keys(later)
+        }
+        if not all(present) and set(rows) & later_keys:
+            raise ValueError(
+                f"Submission receipt skips incomplete wave {wave.key}"
+            )
+        if any(present) and not all(present):
+            release = release_wave(wave)
+            return {
+                "status": "resumed_partial_wave",
+                "wave": wave.key,
+                "release": release,
+            }
+        if not any(present):
+            if index > 0:
+                previous = waves[index - 1]
+                previous_controller = _controller_receipt_key(previous)
+                if previous.attach_controller and previous_controller in rows:
+                    raise ValueError(
+                        "No submission is missing: the recorded controller "
+                        f"{previous_controller} owns release of {wave.key}"
+                    )
+            release = release_wave(wave)
+            return {
+                "status": "resumed_empty_wave",
+                "wave": wave.key,
+                "release": release,
+            }
+        if wave.attach_controller:
+            controller_key = _controller_receipt_key(wave)
+            if controller_key not in rows:
+                attached = attach_controller(wave)
+                return {
+                    "status": "attached_missing_controller",
+                    "wave": wave.key,
+                    "controller": attached,
+                }
+        else:
+            return {"status": "already_submitted", "wave": wave.key}
+    raise ValueError("Submission receipt does not map to the production wave plan")
 
 
 def release_wave_with_controller(

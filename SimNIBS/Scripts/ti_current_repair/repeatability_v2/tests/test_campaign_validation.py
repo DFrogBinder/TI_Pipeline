@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from ti_current_repair.repeatability_v2.campaign_validation import (
+    _validate_cache,
     expected_task_identities,
     stage_task_identities,
     validate_stage_outputs,
@@ -395,3 +396,44 @@ def test_scaffold_stage_validation_accepts_exact_subjects_and_rejects_missing(
     missing.unlink()
     with pytest.raises(FileNotFoundError, match="scaffold"):
         validate_stage_outputs(profile, "subject_scaffolds")
+
+
+def test_cache_validation_rejects_geometry_not_selected_from_remesh(
+    tmp_path: Path,
+) -> None:
+    profile = OperationalProfile.from_mapping(_profile(tmp_path))
+    subject = profile.study_config.subjects[0]
+    target = "left_hippocampus"
+    task = SimulationTask(subject, target, "remesh", 1)
+    _write_scaffold(profile, subject)
+    _write_task(profile, task, {"1": "a" * 64, "2": "b" * 64})
+    cache_root = profile.cache_root / subject / target
+    cache_root.mkdir(parents=True, exist_ok=True)
+    pair_caches = {}
+    for pair in (1, 2):
+        path = cache_root / f"pair{pair}_geometry_cache.msh"
+        path.write_text("cache", encoding="utf-8")
+        pair_caches[str(pair)] = str(path)
+    wrong_geometry = {"1": "c" * 64, "2": "d" * 64}
+    (cache_root / "cache_manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 2,
+                "status": "ready",
+                "segmentation_policy": "reuse_approved_corrected_maps",
+                "segmentation_source_version": "4.0.1",
+                "subject": subject,
+                "target": target,
+                "source_repeat": 1,
+                "pair_caches": pair_caches,
+                "geometry_sha256": wrong_geometry,
+                "source_geometry_sha256": wrong_geometry,
+                "result_fields_removed": True,
+                "pair_specific": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="selected remesh geometry"):
+        _validate_cache(profile, subject, target)

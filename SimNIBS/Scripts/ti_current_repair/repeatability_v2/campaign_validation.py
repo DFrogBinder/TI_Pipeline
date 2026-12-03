@@ -174,6 +174,19 @@ def _validate_cache(
     source_repeat = int(cache.get("source_repeat", -1))
     if not 1 <= source_repeat <= profile.study_config.repeat_count:
         raise ValueError(f"Invalid fixed cache source repeat: {path}")
+    source_manifest_path = (
+        profile.output_root
+        / subject
+        / target
+        / "remesh"
+        / f"repeat_{source_repeat:03d}"
+        / "task_manifest.json"
+    )
+    source_manifest = _json_object(source_manifest_path, "cache source manifest")
+    if source_manifest.get("geometry_sha256") != dict(source_geometry):
+        raise ValueError(
+            f"Fixed cache does not match its selected remesh geometry: {path}"
+        )
     return path.resolve(), cache
 
 

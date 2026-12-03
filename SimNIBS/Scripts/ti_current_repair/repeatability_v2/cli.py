@@ -161,6 +161,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             build_production_wave_plan,
             initialize_submission_receipt,
             release_wave_with_controller,
+            resume_campaign_submission,
         )
 
         profile_path = Path(args.profile).expanduser().resolve(strict=True)
@@ -185,13 +186,26 @@ def main(argv: Sequence[str] | None = None) -> int:
                 python_bin=args.python_bin,
             )
         elif args.command == "attach-controller":
-            result = attach_missing_controller(
+            result = resume_campaign_submission(
                 receipt_path=receipt_path,
-                profile_path=profile_path,
-                controller_script=controller_script,
-                log_root=log_root,
-                simnibs_module=args.simnibs_module,
-                python_bin=args.python_bin,
+                attach_controller=lambda wave: attach_missing_controller(
+                    receipt_path=receipt_path,
+                    profile_path=profile_path,
+                    controller_script=controller_script,
+                    log_root=log_root,
+                    simnibs_module=args.simnibs_module,
+                    python_bin=args.python_bin,
+                ),
+                release_wave=lambda wave: release_wave_with_controller(
+                    wave=wave,
+                    receipt_path=receipt_path,
+                    profile_path=profile_path,
+                    worker_script=worker_script,
+                    controller_script=controller_script,
+                    log_root=log_root,
+                    simnibs_module=args.simnibs_module,
+                    python_bin=args.python_bin,
+                ),
             )
         else:
             profile = load_profile(profile_path)

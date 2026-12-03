@@ -145,11 +145,14 @@ bash ti_current_repair/repeatability_v2/hpc/submit.sh resume
 `resume` is intentionally narrower than `run`: it requires an explicitly
 named, existing, non-symlink receipt and continues only the first incomplete
 wave. For the current three-row receipt it adds exactly one missing controller.
-That controller validates the first-wave outputs before it submits the 800
-remesh-extraction tasks. If a later wave submission is interrupted after some
-jobs have been accepted, the append-only receipt identifies the accepted
-subset; `resume` submits only missing stage keys and then restores that wave's
-controller.
+Because completed Slurm job IDs can age out of the active dependency table,
+this recovery controller is submitted without a stale `afterok` dependency.
+Its first action is still to validate every first-wave artifact before it
+submits the 800 remesh-extraction tasks. Controllers attached to newly released
+waves retain their normal `afterok` dependencies. If a later wave submission is
+interrupted after some jobs have been accepted, the append-only receipt
+identifies the accepted subset; `resume` submits only missing stage keys and
+then restores that wave's controller.
 
 The final validator requires all 1,600 task manifests, 4,800 native outcome
 rows, 3,200 geometry rows, 20 fixed caches, 10 subject scaffolds, and 1,600 QC

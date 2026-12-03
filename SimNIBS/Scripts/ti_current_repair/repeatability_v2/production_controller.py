@@ -378,7 +378,7 @@ def build_controller_command(
 ) -> list[str]:
     if simnibs_module != "SimNIBS/4.6.0-foss-2025b":
         raise ValueError("Controller requires SimNIBS/4.6.0-foss-2025b")
-    if not dependency_job_ids or any(not value.isdigit() for value in dependency_job_ids):
+    if any(not value.isdigit() for value in dependency_job_ids):
         raise ValueError("Controller dependencies must be numeric Slurm job IDs")
     exported = {
         "V2_PROFILE": str(profile_path.resolve()),
@@ -391,7 +391,7 @@ def build_controller_command(
     }
     if any("," in value for value in exported.values()):
         raise ValueError("Slurm export values cannot contain commas")
-    return [
+    command = [
         "sbatch",
         "--parsable",
         "--partition=sheffield",
@@ -401,10 +401,12 @@ def build_controller_command(
         f"--job-name=repv2-controller-{wave.key}",
         f"--output={log_root.resolve()}/repv2-controller-%j.out",
         f"--error={log_root.resolve()}/repv2-controller-%j.err",
-        "--dependency=afterok:" + ":".join(dependency_job_ids),
         "--export=ALL," + ",".join(f"{key}={value}" for key, value in exported.items()),
         str(controller_script.resolve()),
     ]
+    if dependency_job_ids:
+        command.insert(-2, "--dependency=afterok:" + ":".join(dependency_job_ids))
+    return command
 
 
 def attach_wave_controller(
@@ -416,6 +418,7 @@ def attach_wave_controller(
     log_root: Path,
     simnibs_module: str,
     python_bin: str,
+    wait_for_wave_jobs: bool = True,
     command_runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
 ) -> dict[str, str]:
     if not wave.attach_controller:
@@ -427,7 +430,11 @@ def attach_wave_controller(
     missing = [job.receipt_key for job in wave.jobs if job.receipt_key not in rows]
     if missing:
         raise ValueError(f"Cannot attach controller; wave stages are missing: {missing}")
-    dependencies = tuple(rows[job.receipt_key].job_id for job in wave.jobs)
+    dependencies = (
+        tuple(rows[job.receipt_key].job_id for job in wave.jobs)
+        if wait_for_wave_jobs
+        else ()
+    )
     log_root.mkdir(parents=True, exist_ok=True)
     command = build_controller_command(
         wave=wave,
@@ -446,7 +453,9 @@ def attach_wave_controller(
             receipt_path,
             stage=key,
             job_id=job_id,
-            dependency="afterok:" + ":".join(dependencies),
+            dependency=(
+                "afterok:" + ":".join(dependencies) if dependencies else ""
+            ),
         )
     except Exception as error:
         _write_failure(
@@ -491,6 +500,7 @@ def attach_missing_controller(
         log_root=log_root,
         simnibs_module=simnibs_module,
         python_bin=python_bin,
+        wait_for_wave_jobs=False,
         command_runner=command_runner,
     )
 

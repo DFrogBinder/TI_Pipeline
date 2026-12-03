@@ -309,7 +309,7 @@ def test_submit_wave_resumes_missing_jobs_without_resubmitting_cache(
     assert all("--dependency=afterok:200" in command for command in submitted)
 
 
-def test_attach_missing_controller_records_exact_46_controller_command(
+def test_attach_missing_controller_omits_stale_completed_job_dependencies(
     tmp_path: Path,
 ) -> None:
     receipt = tmp_path / "submitted_job_ids.tsv"
@@ -344,14 +344,53 @@ def test_attach_missing_controller_records_exact_46_controller_command(
     }
     assert len(commands) == 1
     command = commands[0]
-    assert "--dependency=afterok:100:101:102" in command
+    assert not any(value.startswith("--dependency=") for value in command)
     export = next(value for value in command if value.startswith("--export="))
     assert "V2_COMPLETED_WAVE=initial_remesh" in export
     assert f"V2_SUBMISSION_RECEIPT={receipt}" in export
     assert "SIMNIBS_MODULE=SimNIBS/4.6.0-foss-2025b" in export
-    assert read_submission_receipt(receipt)[
+    controller = read_submission_receipt(receipt)[
         "controller_after_initial_remesh"
-    ].job_id == "103"
+    ]
+    assert controller.job_id == "103"
+    assert controller.dependency == ""
+
+
+def test_attach_wave_controller_keeps_dependency_for_new_active_wave(
+    tmp_path: Path,
+) -> None:
+    receipt = tmp_path / "submitted_job_ids.tsv"
+    receipt.write_text(
+        "stage\tjob_id\tdependency\n"
+        "subject_scaffolds\t100\t\n"
+        "left_remesh\t101\tafterok:100\n"
+        "right_remesh\t102\tafterok:100\n",
+        encoding="utf-8",
+    )
+    commands: list[list[str]] = []
+
+    def runner(
+        command: list[str], **_: object
+    ) -> subprocess.CompletedProcess[str]:
+        commands.append(command)
+        return subprocess.CompletedProcess(command, 0, stdout="103\n")
+
+    attach_wave_controller(
+        wave=build_production_wave_plan()[0],
+        receipt_path=receipt,
+        profile_path=tmp_path / "profile.json",
+        controller_script=tmp_path / "controller.slurm",
+        log_root=tmp_path / "logs",
+        simnibs_module="SimNIBS/4.6.0-foss-2025b",
+        python_bin="python",
+        command_runner=runner,
+    )
+
+    assert "--dependency=afterok:100:101:102" in commands[0]
+    controller = read_submission_receipt(receipt)[
+        "controller_after_initial_remesh"
+    ]
+    assert controller.dependency == "afterok:100:101:102"
 
 
 def test_attach_wave_controller_refuses_duplicate_controller(tmp_path: Path) -> None:

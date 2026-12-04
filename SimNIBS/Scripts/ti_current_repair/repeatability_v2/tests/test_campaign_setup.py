@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+import gzip
 import hashlib
 import json
 from pathlib import Path
@@ -19,7 +20,9 @@ def _sha(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def _staged_inputs(root: Path) -> tuple[Path, Path, Path]:
+def _staged_inputs(
+    root: Path, *, compressed_segmentation_source: bool = False
+) -> tuple[Path, Path, Path]:
     staged = root / "staged"
     atlas_root = root / "atlases"
     targets = root / "targets.csv"
@@ -34,16 +37,28 @@ def _staged_inputs(root: Path) -> tuple[Path, Path, Path]:
             ("segmentation", "_T1w_ras_1mm_T1andT2_masks.nii"),
         ):
             destination = anat / f"{subject}{suffix}"
-            destination.write_text(f"{kind}-{subject}", encoding="utf-8")
+            payload = f"{kind}-{subject}".encode()
+            destination.write_bytes(payload)
+            source = f"/source/{subject}/{kind}"
+            source_hash = _sha(destination)
+            transform = "copy"
+            if kind == "segmentation" and compressed_segmentation_source:
+                source_path = root / "source" / subject / "corrected.nii.gz"
+                source_path.parent.mkdir(parents=True, exist_ok=True)
+                with gzip.GzipFile(source_path, "wb", mtime=0) as handle:
+                    handle.write(payload)
+                source = str(source_path)
+                source_hash = _sha(source_path)
+                transform = "gunzip"
             relative = destination.relative_to(staged)
             rows.append(
                 {
                     "subject": subject,
                     "kind": kind,
-                    "source": f"/source/{subject}/{kind}",
-                    "source_sha256": _sha(destination),
-                    "expected_source_sha256": _sha(destination),
-                    "transform": "copy",
+                    "source": source,
+                    "source_sha256": source_hash,
+                    "expected_source_sha256": source_hash,
+                    "transform": transform,
                     "destination": str(relative),
                     "size_bytes": destination.stat().st_size,
                     "sha256": _sha(destination),
@@ -73,6 +88,35 @@ def _staged_inputs(root: Path) -> tuple[Path, Path, Path]:
         encoding="utf-8",
     )
     return staged, atlas_root, targets
+
+
+def test_profile_uses_verified_gzip_corrected_map_source(tmp_path: Path) -> None:
+    staged, atlas_root, targets = _staged_inputs(
+        tmp_path, compressed_segmentation_source=True
+    )
+    profile_path = tmp_path / "campaign" / "operational_profile.json"
+
+    build_operational_profile(
+        staged_input_root=staged,
+        atlas_root=atlas_root,
+        targets_csv=targets,
+        output_root=tmp_path / "production",
+        cache_root=tmp_path / "cache",
+        historical_read_only_roots=(tmp_path / "historical",),
+        simnibs_module="SimNIBS/4.6.0-foss-2025b",
+        profile_output=profile_path,
+    )
+
+    profile = load_profile(profile_path)
+    subject = CANONICAL_SUBJECTS[0]
+    corrected = profile.subject_inputs[subject].corrected_segmentation
+    expected = (tmp_path / "source" / subject / "corrected.nii.gz").resolve()
+
+    assert corrected == expected
+    assert corrected.read_bytes()[:2] == b"\x1f\x8b"
+    assert profile.study_config.corrected_segmentation_sha256[subject] == _sha(
+        expected
+    )
 
 
 def test_build_profile_from_verified_staging_manifest(tmp_path: Path) -> None:

@@ -118,7 +118,35 @@ def _read_staged_manifest(root: Path) -> dict[tuple[str, str], Path]:
         expected_size = int(row.get("size_bytes", -1))
         if expected_size <= 0 or path.stat().st_size != expected_size:
             raise ValueError(f"size mismatch for staged input: {path}")
-        observed[key] = path
+        selected = path
+        if key[1] == "segmentation" and row.get("transform") == "gunzip":
+            source_candidate = Path(str(row.get("source", ""))).expanduser()
+            if not source_candidate.is_absolute() or source_candidate.is_symlink():
+                raise ValueError(
+                    f"Unsafe corrected segmentation source: {source_candidate}"
+                )
+            source = source_candidate.resolve(strict=True)
+            if not source.is_file() or source.suffixes[-2:] != [".nii", ".gz"]:
+                raise ValueError(
+                    f"Corrected segmentation source must be a NIfTI gzip file: {source}"
+                )
+            source_hash = sha256_file(source)
+            recorded_source_hash = str(row.get("source_sha256", ""))
+            expected_source_hash = str(row.get("expected_source_sha256", ""))
+            if source_hash != recorded_source_hash or (
+                expected_source_hash and source_hash != expected_source_hash
+            ):
+                raise ValueError(
+                    f"hash mismatch for corrected segmentation source: {source}"
+                )
+            with source.open("rb") as handle:
+                if handle.read(2) != b"\x1f\x8b":
+                    raise ValueError(
+                        "Corrected segmentation source has a .nii.gz name but "
+                        f"is not gzip-compressed: {source}"
+                    )
+            selected = source
+        observed[key] = selected
     missing = expected_keys - set(observed)
     if missing:
         raise ValueError(f"Staged dataset is missing inputs: {sorted(missing)}")

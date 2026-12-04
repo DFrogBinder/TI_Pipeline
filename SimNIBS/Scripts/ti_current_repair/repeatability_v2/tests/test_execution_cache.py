@@ -27,6 +27,7 @@ from ti_current_repair.repeatability_v2.simnibs_adapter import (
     SimNIBS46RemeshAdapter,
 )
 from ti_current_repair.repeatability_v2.scaffold import prepare_subject_scaffold
+from ti_current_repair.repeatability_v2 import worker
 
 
 def _write(path: Path, text: str) -> Path:
@@ -899,31 +900,34 @@ def test_scaffold_is_prepared_once_and_fixed_label_builder_calls_only_meshmesh(
     corrected = tmp_path / "corrected.nii.gz"
     for path in (t1, t2):
         nib.save(nib.Nifti1Image(np.ones((2, 2, 2), dtype=np.float32), affine), path)
-    nib.save(
-        nib.Nifti1Image(np.full((2, 2, 2), 7, dtype=np.uint16), affine),
-        corrected,
-    )
+    corrected_values = np.zeros((2, 2, 3), dtype=np.uint16)
+    corrected_values[:, :, :2] = 7
+    nib.save(nib.Nifti1Image(corrected_values, affine), corrected)
     scaffold_root = tmp_path / "scaffolds" / subject
     commands: list[list[str]] = []
+    observed_at_temporary_mesh: list[np.ndarray] = []
 
     def scaffold_runner(command: list[str], cwd: Path) -> None:
         commands.append(command)
         assert cwd == scaffold_root / "attempts" / "attempt_001"
-        if command[0] == "charm":
+        if "--segment" in command:
             m2m = cwd / f"m2m_{subject}"
             label = m2m / "label_prep" / "tissue_labeling_upsampled.nii.gz"
             label.parent.mkdir(parents=True, exist_ok=True)
             nib.save(
                 nib.Nifti1Image(np.ones((2, 2, 2), dtype=np.uint16), affine), label
             )
+        elif command == ["charm", subject, "--mesh"]:
+            m2m = cwd / f"m2m_{subject}"
+            label = m2m / "label_prep" / "tissue_labeling_upsampled.nii.gz"
+            observed_at_temporary_mesh.append(np.asarray(nib.load(label).dataobj))
             _write(
                 m2m / "eeg_positions" / "EEG10-10_UI_Jurak_2007.csv",
-                "cap",
+                "Electrode,0,0,0,F8\nElectrode,0,0,0,P8\n",
             )
+            _write(m2m / f"{subject}.msh", "temporary-corrected-head-mesh")
         else:
-            assert command[0] == "meshmesh"
-            assert command[-2:] == ["--nthreads", "8"]
-            _write(Path(command[2]), "validation-mesh")
+            raise AssertionError(f"unexpected scaffold command: {command}")
 
     receipt = prepare_subject_scaffold(
         subject=subject,
@@ -939,12 +943,42 @@ def test_scaffold_is_prepared_once_and_fixed_label_builder_calls_only_meshmesh(
             "tissue_tags": [1, 2, 3, 4, 5],
             "maximum_extent_mm": 200.0,
         },
+        required_electrodes=("F8", "P8"),
     )
 
-    assert [command[0] for command in commands] == ["charm", "meshmesh"]
+    assert commands == [
+        [
+            "charm",
+            subject,
+            str(t1),
+            str(t2),
+            "--registerT2",
+            "--initatlas",
+            "--segment",
+            "--forceqform",
+        ],
+        ["charm", subject, "--mesh"],
+    ]
+    assert len(observed_at_temporary_mesh) == 1
+    assert np.array_equal(observed_at_temporary_mesh[0], corrected_values)
     assert receipt["status"] == "ready"
+    assert receipt["schema_version"] == 3
     assert receipt["attempt"] == 1
     assert receipt["generated_segmentation_authoritative"] is False
+    assert (
+        receipt["generated_segmentation_role"]
+        == "bootstrap_only_replaced_before_meshing"
+    )
+    assert receipt["installed_corrected_label_sha256"] == _sha(corrected)
+    assert receipt["eeg_cap_generation_label_sha256"] == _sha(corrected)
+    assert (
+        receipt["eeg_cap_geometry_policy"] == "generated_after_corrected_label_install"
+    )
+    assert receipt["required_electrodes"] == ["F8", "P8"]
+    assert receipt["temporary_mesh_removed"] is True
+    assert not (
+        Path(receipt["attempt_root"]) / f"m2m_{subject}" / f"{subject}.msh"
+    ).exists()
     assert receipt["corrected_label_mesh_qc"]["tetrahedra"] == 200
     scaffold_manifest = scaffold_root / "scaffold_manifest.json"
     assert (
@@ -975,6 +1009,17 @@ def test_scaffold_is_prepared_once_and_fixed_label_builder_calls_only_meshmesh(
     assert builder.provenance["segmentation_rerun"] is False
     assert builder.provenance["meshing_backend"] == "meshmesh"
 
+    incomplete_cap = json.loads(scaffold_manifest.read_text(encoding="utf-8"))
+    incomplete_cap["required_electrodes"] = ["Cz", "F8", "P8"]
+    scaffold_manifest.write_text(json.dumps(incomplete_cap), encoding="utf-8")
+    with pytest.raises(ValueError, match="required electrodes"):
+        FixedLabelMeshBuilder(
+            subject=subject,
+            scaffold_manifest=scaffold_manifest,
+            workspace=tmp_path / "incomplete-cap-workspace",
+        )
+
+    scaffold_manifest.write_text(json.dumps(receipt), encoding="utf-8")
     ambiguous = json.loads(scaffold_manifest.read_text(encoding="utf-8"))
     ambiguous.pop("segmentation_source_version")
     scaffold_manifest.write_text(json.dumps(ambiguous), encoding="utf-8")
@@ -1003,7 +1048,7 @@ def test_scaffold_retry_preserves_failed_attempt_and_promotes_only_success(
 
     def runner(command: list[str], cwd: Path) -> None:
         nonlocal charm_calls
-        if command[0] == "charm":
+        if "--segment" in command:
             charm_calls += 1
             if charm_calls == 1:
                 _write(cwd / "partial-charm-output", "partial")
@@ -1014,9 +1059,15 @@ def test_scaffold_retry_preserves_failed_attempt_and_promotes_only_success(
             nib.save(
                 nib.Nifti1Image(np.ones((2, 2, 2), dtype=np.uint16), affine), label
             )
-            _write(m2m / "eeg_positions" / "EEG10-10_UI_Jurak_2007.csv", "cap")
+        elif command == ["charm", subject, "--mesh"]:
+            m2m = cwd / f"m2m_{subject}"
+            _write(
+                m2m / "eeg_positions" / "EEG10-10_UI_Jurak_2007.csv",
+                "Electrode,0,0,0,F8\n",
+            )
+            _write(m2m / f"{subject}.msh", "validation-mesh")
         else:
-            _write(Path(command[2]), "validation-mesh")
+            raise AssertionError(f"unexpected scaffold command: {command}")
 
     kwargs = {
         "subject": subject,
@@ -1036,6 +1087,7 @@ def test_scaffold_retry_preserves_failed_attempt_and_promotes_only_success(
             "tissue_tags": [1, 2, 3],
             "maximum_extent_mm": 200.0,
         },
+        "required_electrodes": ("F8",),
     }
     with pytest.raises(RuntimeError, match="injected scaffold failure"):
         prepare_subject_scaffold(**kwargs)
@@ -1045,8 +1097,85 @@ def test_scaffold_retry_preserves_failed_attempt_and_promotes_only_success(
     receipt = prepare_subject_scaffold(**kwargs)
     assert receipt["attempt"] == 2
     assert Path(receipt["attempt_root"]) == (scaffold_root / "attempts" / "attempt_002")
-    assert Path(receipt["generated_label"]).is_relative_to(
+    assert Path(receipt["installed_corrected_label"]).is_relative_to(
         scaffold_root / "attempts" / "attempt_002"
+    )
+    schema2 = dict(receipt)
+    schema2["schema_version"] = 2
+    (scaffold_root / "scaffold_manifest.json").write_text(
+        json.dumps(schema2), encoding="utf-8"
+    )
+
+    rebuilt = prepare_subject_scaffold(**kwargs)
+
+    assert rebuilt["attempt"] == 3
+    assert (scaffold_root / "attempts/attempt_002").is_dir()
+    assert Path(rebuilt["installed_corrected_label"]).is_relative_to(
+        scaffold_root / "attempts/attempt_003"
+    )
+
+
+def test_scaffold_worker_requires_every_configured_montage_electrode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    subject = "sub-CC110174"
+    inputs = SimpleNamespace(
+        t1=tmp_path / "T1.nii.gz",
+        t2=tmp_path / "T2.nii.gz",
+        corrected_segmentation=tmp_path / "corrected.nii.gz",
+    )
+    profile = SimpleNamespace(
+        subject_inputs={subject: inputs},
+        source_image_sha256={subject: {"t1": "t1-hash", "t2": "t2-hash"}},
+        study_config=SimpleNamespace(
+            targets=("left_hippocampus", "right_m1"),
+            corrected_segmentation_sha256={subject: "seg-hash"},
+        ),
+        montage_presets={
+            "left_hippocampus": "left-preset",
+            "right_m1": "right-preset",
+        },
+        targets_csv=tmp_path / "targets.csv",
+        cache_root=tmp_path / "cache",
+    )
+    stimulations = {
+        "left-preset": SimpleNamespace(
+            pair1=SimpleNamespace(anode="F8", cathode="P8"),
+            pair2=SimpleNamespace(anode="T7", cathode="P7"),
+        ),
+        "right-preset": SimpleNamespace(
+            pair1=SimpleNamespace(anode="Fp2", cathode="F6"),
+            pair2=SimpleNamespace(anode="C4", cathode="CP2"),
+        ),
+    }
+    observed: dict[str, object] = {}
+
+    monkeypatch.setattr(
+        worker,
+        "resolve_confirmed_stimulation",
+        lambda preset, *, targets_csv: stimulations[preset],
+    )
+
+    def fake_prepare_subject_scaffold(**kwargs):
+        observed.update(kwargs)
+        return {"status": "ready"}
+
+    monkeypatch.setattr(
+        worker, "prepare_subject_scaffold", fake_prepare_subject_scaffold
+    )
+
+    result = worker._prepare_scaffold(profile, {"subject_index": 0})
+
+    assert result == {"status": "ready"}
+    assert observed["required_electrodes"] == (
+        "C4",
+        "CP2",
+        "F6",
+        "F8",
+        "Fp2",
+        "P7",
+        "P8",
+        "T7",
     )
 
 

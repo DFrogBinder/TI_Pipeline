@@ -44,10 +44,13 @@ preflight. HPC execution remains user-only.
   4.6 remeshing/simulation condition, not independent 4.6 segmentation.
 - Native `.msh` `ElementData` stored and analysed as float64 is authoritative.
   NIfTI output is float32 qualitative QC under `_derived_qc` only.
-- A one-per-subject SimNIBS 4.6 CHARM run supplies registration and EEG-cap
-  coordinates only. Its generated segmentation is explicitly
-  non-authoritative. The stage also creates one unsimulated corrected-label
-  mesh for structural QC before the arrays are released.
+- A one-per-subject SimNIBS 4.6 CHARM segmentation supplies registration
+  support only. Before CHARM creates the EEG cap, the generated label is
+  replaced by the exact hash-verified approved corrected map, matching the
+  established 4.0.1 corrected-map workflow. CHARM then creates one temporary,
+  unsimulated corrected-label mesh for cap generation and structural QC; that
+  mesh is deleted after validation. The schema-3 scaffold receipt records this
+  order and the hashes of both the installed corrected label and resulting cap.
 - Every remesh repeat calls SimNIBS 4.6 `meshmesh` directly on the approved
   corrected map with the installation `charm.ini`, then rebuilds both
   electrode pairs. It does not rerun segmentation.
@@ -125,6 +128,14 @@ scaffold and simulation attempts remain in append-only
 the stable manifest. Preflight itself creates no output or cache root and
 submits no job. Every submission, controller and worker independently verifies
 the exact module and imported SimNIBS version.
+
+Schema-2 scaffold receipts are intentionally not reusable because their EEG
+caps were generated before corrected-label installation. Recovery preserves
+the old receipt while constructing a new append-only attempt, and atomically
+promotes a schema-3 receipt only after the installed label, all configured
+montage electrodes, temporary mesh QC, cap hash and temporary-mesh deletion
+have validated. The approved source corrected map is never resampled or
+modified.
 
 ### Recover the initial wave after a false-complete worker
 

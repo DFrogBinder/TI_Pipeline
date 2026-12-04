@@ -206,7 +206,7 @@ def _validate_scaffold(
         ),
     }
     if (
-        receipt.get("schema_version") != 2
+        receipt.get("schema_version") != 3
         or receipt.get("status") != "ready"
         or receipt.get("simnibs_version") != "4.6.0"
         or receipt.get("segmentation_policy") != "reuse_approved_corrected_maps"
@@ -215,14 +215,21 @@ def _validate_scaffold(
         or receipt.get("source_hashes") != expected_sources
         or receipt.get("generated_segmentation_authoritative") is not False
         or receipt.get("generated_segmentation_role")
-        != "registration_and_eeg_scaffold_only"
+        != "bootstrap_only_replaced_before_meshing"
         or Path(str(receipt.get("authoritative_meshing_label", ""))).resolve()
         != inputs.corrected_segmentation.resolve()
         or receipt.get("authoritative_meshing_label_sha256")
         != profile.study_config.corrected_segmentation_sha256[subject]
+        or receipt.get("installed_corrected_label_sha256")
+        != profile.study_config.corrected_segmentation_sha256[subject]
+        or receipt.get("eeg_cap_generation_label_sha256")
+        != profile.study_config.corrected_segmentation_sha256[subject]
+        or receipt.get("eeg_cap_geometry_policy")
+        != "generated_after_corrected_label_install"
+        or receipt.get("temporary_mesh_removed") is not True
         or receipt.get("source_outputs_modified") is not False
         or receipt.get("corrected_label_validation_role")
-        != "preflight_qc_only_not_simulated"
+        != "temporary_charm_mesh_removed_not_simulated"
     ):
         raise ValueError(f"Invalid subject scaffold contract: {path}")
     attempt = int(receipt.get("attempt", -1))
@@ -236,12 +243,8 @@ def _validate_scaffold(
     ):
         raise ValueError(f"Subject scaffold attempt contract differs: {path}")
     for path_key, hash_key in (
-        ("generated_label", "generated_label_sha256"),
+        ("installed_corrected_label", "installed_corrected_label_sha256"),
         ("eeg_cap", "eeg_cap_sha256"),
-        (
-            "corrected_label_validation_mesh",
-            "corrected_label_validation_mesh_sha256",
-        ),
     ):
         candidate = Path(str(receipt.get(path_key, "")))
         if (
@@ -251,6 +254,30 @@ def _validate_scaffold(
             or sha256_file(candidate) != receipt.get(hash_key)
         ):
             raise ValueError(f"Subject scaffold output changed: {candidate}")
+    temporary_mesh = Path(str(receipt.get("temporary_mesh_path", "")))
+    if (
+        not temporary_mesh.resolve().is_relative_to(expected_attempt_root.resolve())
+        or temporary_mesh.exists()
+        or temporary_mesh.is_symlink()
+        or int(receipt.get("temporary_mesh_bytes_before_removal", 0)) <= 0
+        or SHA256.fullmatch(
+            str(receipt.get("temporary_mesh_sha256_before_removal", ""))
+        )
+        is None
+    ):
+        raise ValueError(f"Subject temporary scaffold mesh contract differs: {path}")
+    required = receipt.get("required_electrodes")
+    if (
+        not isinstance(required, list)
+        or not required
+        or required != sorted(set(map(str, required)))
+    ):
+        raise ValueError(f"Subject scaffold electrode contract differs: {path}")
+    eeg_cap = Path(str(receipt["eeg_cap"]))
+    with eeg_cap.open("r", encoding="utf-8", newline="") as handle:
+        cap_names = {row[-1].strip() for row in csv.reader(handle) if row}
+    if not set(required).issubset(cap_names):
+        raise ValueError(f"Subject scaffold EEG cap lacks required electrodes: {path}")
     mesh_qc = receipt.get("corrected_label_mesh_qc")
     if (
         not isinstance(mesh_qc, Mapping)

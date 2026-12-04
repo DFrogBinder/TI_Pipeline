@@ -209,6 +209,19 @@ def _prepare_scaffold(
 ) -> dict[str, object]:
     subject = CANONICAL_SUBJECTS[int(mapping["subject_index"])]
     inputs = profile.subject_inputs[subject]
+    required_electrodes: set[str] = set()
+    for target in profile.study_config.targets:
+        stimulation = resolve_confirmed_stimulation(
+            profile.montage_presets[target], targets_csv=profile.targets_csv
+        )
+        required_electrodes.update(
+            (
+                stimulation.pair1.anode,
+                stimulation.pair1.cathode,
+                stimulation.pair2.anode,
+                stimulation.pair2.cathode,
+            )
+        )
     return prepare_subject_scaffold(
         subject=subject,
         t1_path=inputs.t1,
@@ -222,6 +235,7 @@ def _prepare_scaffold(
                 profile.study_config.corrected_segmentation_sha256[subject]
             ),
         },
+        required_electrodes=tuple(sorted(required_electrodes)),
     )
 
 

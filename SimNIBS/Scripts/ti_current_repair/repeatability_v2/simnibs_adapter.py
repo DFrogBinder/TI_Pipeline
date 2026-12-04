@@ -7,6 +7,7 @@ operation in that code path.
 
 from __future__ import annotations
 
+import csv
 from copy import deepcopy
 import hashlib
 import inspect
@@ -139,7 +140,7 @@ class FixedLabelMeshBuilder:
         receipt = json.loads(scaffold_manifest.read_text(encoding="utf-8"))
         if (
             not isinstance(receipt, dict)
-            or receipt.get("schema_version") != 2
+            or receipt.get("schema_version") != 3
             or receipt.get("status") != "ready"
             or receipt.get("subject") != subject
             or receipt.get("simnibs_version") != "4.6.0"
@@ -147,10 +148,39 @@ class FixedLabelMeshBuilder:
             or receipt.get("segmentation_source_version") != "4.0.1"
             or receipt.get("generated_segmentation_authoritative") is not False
             or receipt.get("generated_segmentation_role")
-            != "registration_and_eeg_scaffold_only"
+            != "bootstrap_only_replaced_before_meshing"
+            or receipt.get("eeg_cap_geometry_policy")
+            != "generated_after_corrected_label_install"
+            or receipt.get("eeg_cap_generation_label_sha256")
+            != receipt.get("authoritative_meshing_label_sha256")
+            or receipt.get("installed_corrected_label_sha256")
+            != receipt.get("authoritative_meshing_label_sha256")
+            or receipt.get("temporary_mesh_removed") is not True
+            or receipt.get("corrected_label_validation_role")
+            != "temporary_charm_mesh_removed_not_simulated"
+            or not isinstance(receipt.get("required_electrodes"), list)
+            or not receipt.get("required_electrodes")
             or receipt.get("source_outputs_modified") is not False
         ):
             raise ValueError(f"Invalid SimNIBS 4.6 scaffold: {scaffold_manifest}")
+        installed_label = Path(str(receipt.get("installed_corrected_label", "")))
+        temporary_mesh = Path(str(receipt.get("temporary_mesh_path", "")))
+        if (
+            not installed_label.is_file()
+            or installed_label.is_symlink()
+            or sha256_file(installed_label)
+            != receipt.get("installed_corrected_label_sha256")
+            or temporary_mesh.exists()
+            or temporary_mesh.is_symlink()
+        ):
+            raise ValueError(f"Invalid SimNIBS 4.6 scaffold: {scaffold_manifest}")
+        eeg_cap = Path(str(receipt.get("eeg_cap", "")))
+        with eeg_cap.open("r", encoding="utf-8", newline="") as handle:
+            cap_names = {row[-1].strip() for row in csv.reader(handle) if row}
+        if not set(map(str, receipt["required_electrodes"])).issubset(cap_names):
+            raise ValueError(
+                f"Scaffold EEG cap lacks required electrodes: {scaffold_manifest}"
+            )
         self._receipt = receipt
         self.provenance: dict[str, object] = {}
 

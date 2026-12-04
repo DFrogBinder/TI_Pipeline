@@ -220,15 +220,23 @@ def _write_scaffold(profile: OperationalProfile, subject: str) -> Path:
     eeg_cap = (
         attempt_root / f"m2m_{subject}" / "eeg_positions" / "EEG10-10_UI_Jurak_2007.csv"
     )
-    validation_mesh = attempt_root / "corrected_label_validation.msh"
     generated.parent.mkdir(parents=True, exist_ok=True)
-    generated.write_text("generated", encoding="utf-8")
+    generated.write_text("bootstrap", encoding="utf-8")
+    bootstrap_hash = _sha(generated)
+    generated.write_bytes(
+        profile.subject_inputs[subject].corrected_segmentation.read_bytes()
+    )
     eeg_cap.parent.mkdir(parents=True, exist_ok=True)
-    eeg_cap.write_text("cap", encoding="utf-8")
-    validation_mesh.write_text("validation", encoding="utf-8")
+    required_electrodes = ["C4", "CP2", "F6", "F8", "Fp2", "P7", "P8", "T7"]
+    eeg_cap.write_text(
+        "".join(f"Electrode,0,0,0,{name}\n" for name in required_electrodes),
+        encoding="utf-8",
+    )
     inputs = profile.subject_inputs[subject]
+    corrected_hash = profile.study_config.corrected_segmentation_sha256[subject]
+    temporary_mesh = attempt_root / f"m2m_{subject}" / f"{subject}.msh"
     receipt = {
-        "schema_version": 2,
+        "schema_version": 3,
         "status": "ready",
         "simnibs_version": "4.6.0",
         "segmentation_policy": "reuse_approved_corrected_maps",
@@ -243,25 +251,33 @@ def _write_scaffold(profile: OperationalProfile, subject: str) -> Path:
                 profile.study_config.corrected_segmentation_sha256[subject]
             ),
         },
-        "generated_label": str(generated.resolve()),
-        "generated_label_sha256": _sha(generated),
+        "generated_label_sha256_before_corrected_install": bootstrap_hash,
         "generated_segmentation_authoritative": False,
-        "generated_segmentation_role": "registration_and_eeg_scaffold_only",
+        "generated_segmentation_role": "bootstrap_only_replaced_before_meshing",
         "authoritative_meshing_label": str(inputs.corrected_segmentation.resolve()),
-        "authoritative_meshing_label_sha256": (
-            profile.study_config.corrected_segmentation_sha256[subject]
-        ),
+        "authoritative_meshing_label_sha256": corrected_hash,
+        "installed_corrected_label": str(generated.resolve()),
+        "installed_corrected_label_sha256": corrected_hash,
         "eeg_cap": str(eeg_cap.resolve()),
         "eeg_cap_sha256": _sha(eeg_cap),
-        "corrected_label_validation_mesh": str(validation_mesh.resolve()),
-        "corrected_label_validation_mesh_sha256": _sha(validation_mesh),
+        "eeg_cap_generation_label_sha256": corrected_hash,
+        "eeg_cap_geometry_policy": "generated_after_corrected_label_install",
+        "required_electrodes": required_electrodes,
+        "temporary_mesh_path": str(temporary_mesh.resolve()),
+        "temporary_mesh_bytes_before_removal": 10,
+        "temporary_mesh_sha256_before_removal": hashlib.sha256(
+            b"validation"
+        ).hexdigest(),
+        "temporary_mesh_removed": True,
         "corrected_label_mesh_qc": {
             "nodes": 100,
             "tetrahedra": 200,
             "tissue_tags": [1, 2, 3, 4, 5],
             "maximum_extent_mm": 200.0,
         },
-        "corrected_label_validation_role": "preflight_qc_only_not_simulated",
+        "corrected_label_validation_role": (
+            "temporary_charm_mesh_removed_not_simulated"
+        ),
         "source_outputs_modified": False,
     }
     path = root / "scaffold_manifest.json"
@@ -395,6 +411,23 @@ def test_scaffold_stage_validation_accepts_exact_subjects_and_rejects_missing(
     )
     missing.unlink()
     with pytest.raises(FileNotFoundError, match="scaffold"):
+        validate_stage_outputs(profile, "subject_scaffolds")
+
+
+def test_scaffold_stage_validation_rejects_cap_from_bootstrap_segmentation(
+    tmp_path: Path,
+) -> None:
+    profile = OperationalProfile.from_mapping(_profile(tmp_path))
+    paths = {
+        subject: _write_scaffold(profile, subject)
+        for subject in profile.study_config.subjects
+    }
+    path = paths[profile.study_config.subjects[0]]
+    receipt = json.loads(path.read_text(encoding="utf-8"))
+    receipt["eeg_cap_generation_label_sha256"] = "0" * 64
+    path.write_text(json.dumps(receipt), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="scaffold contract"):
         validate_stage_outputs(profile, "subject_scaffolds")
 
 

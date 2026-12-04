@@ -82,6 +82,18 @@ class FakeAdapter:
         return _write(output, text)
 
 
+class ScaffoldBoundFakeAdapter(FakeAdapter):
+    def __init__(self, scaffold_hash: str) -> None:
+        self.scaffold_hash = scaffold_hash
+
+    def head_mesh_metadata(self) -> dict[str, object]:
+        return {
+            "meshing_backend": "meshmesh",
+            "scaffold_manifest": "/campaign/scaffold_manifest.json",
+            "scaffold_manifest_sha256": self.scaffold_hash,
+        }
+
+
 def _inputs(tmp_path: Path) -> SourceInputs:
     return SourceInputs(
         corrected_segmentation=_write(tmp_path / "seg.nii.gz", "segmentation"),
@@ -135,6 +147,52 @@ def test_remesh_rebuilds_head_and_both_electrode_geometries_unseeded(
     }
     assert manifest["electrode_names"]["1"] == ["F8", "P7"]
     assert {path: _sha(path) for path in inputs.paths} == before
+
+
+def test_remesh_recomputes_when_scaffold_contract_changes(tmp_path: Path) -> None:
+    inputs = _inputs(tmp_path)
+    expected_hashes = {path: _sha(path) for path in inputs.paths}
+    task = SimulationTask(
+        subject="sub-CC110174",
+        target="left_hippocampus",
+        condition="remesh",
+        repeat=1,
+    )
+    output_root = tmp_path / "v2-output"
+
+    original = run_remesh_task(
+        task=task,
+        inputs=inputs,
+        expected_hashes=expected_hashes,
+        output_root=output_root,
+        adapter=ScaffoldBoundFakeAdapter("1" * 64),
+    )
+    replacement = run_remesh_task(
+        task=task,
+        inputs=inputs,
+        expected_hashes=expected_hashes,
+        output_root=output_root,
+        adapter=ScaffoldBoundFakeAdapter("2" * 64),
+    )
+    resumed = run_remesh_task(
+        task=task,
+        inputs=inputs,
+        expected_hashes=expected_hashes,
+        output_root=output_root,
+        adapter=ScaffoldBoundFakeAdapter("2" * 64),
+    )
+
+    assert original["attempt"] == 1
+    assert replacement["attempt"] == 2
+    assert replacement.get("resumed_valid_output") is None
+    assert replacement["head_mesh_provenance"]["scaffold_manifest_sha256"] == ("2" * 64)
+    assert resumed["attempt"] == 2
+    assert resumed["resumed_valid_output"] is True
+    task_root = (
+        output_root / task.subject / task.target / task.condition / task.repeat_tag
+    )
+    assert (task_root / "attempts/attempt_001/TI.msh").is_file()
+    assert (task_root / "attempts/attempt_002/TI.msh").is_file()
 
 
 def test_remesh_retry_preserves_failed_attempt_and_promotes_only_success(

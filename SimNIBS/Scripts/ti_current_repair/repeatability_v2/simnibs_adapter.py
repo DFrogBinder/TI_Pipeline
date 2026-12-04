@@ -182,7 +182,18 @@ class FixedLabelMeshBuilder:
                 f"Scaffold EEG cap lacks required electrodes: {scaffold_manifest}"
             )
         self._receipt = receipt
-        self.provenance: dict[str, object] = {}
+        self.provenance: dict[str, object] = {
+            "meshing_backend": "meshmesh",
+            "settings_policy": "installation_charm_ini",
+            "segmentation_rerun": False,
+            "scaffold_manifest": str(self.scaffold_manifest.resolve()),
+            "scaffold_manifest_sha256": sha256_file(self.scaffold_manifest),
+            "authoritative_meshing_label": str(receipt["authoritative_meshing_label"]),
+            "authoritative_meshing_label_sha256": str(
+                receipt["authoritative_meshing_label_sha256"]
+            ),
+            "nthreads": self.nthreads,
+        }
 
     @property
     def eeg_cap_path(self) -> Path:
@@ -234,15 +245,8 @@ class FixedLabelMeshBuilder:
         output.parent.mkdir(parents=True, exist_ok=True)
         shutil.move(str(generated), str(output))
         self.provenance = {
-            "meshing_backend": "meshmesh",
-            "settings_policy": "installation_charm_ini",
-            "segmentation_rerun": False,
+            **self.provenance,
             "command": command,
-            "scaffold_manifest": str(self.scaffold_manifest.resolve()),
-            "scaffold_manifest_sha256": sha256_file(self.scaffold_manifest),
-            "authoritative_meshing_label": str(corrected_segmentation.resolve()),
-            "authoritative_meshing_label_sha256": expected_hash,
-            "nthreads": self.nthreads,
             "workspace": str(workspace.resolve()),
         }
         return output

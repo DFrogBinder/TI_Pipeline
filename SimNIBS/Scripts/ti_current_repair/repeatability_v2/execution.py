@@ -116,12 +116,17 @@ def _task_root(output_root: Path, task: SimulationTask) -> Path:
     return output_root / task.subject / task.target / task.condition / task.repeat_tag
 
 
-def _new_attempt_root(task_root: Path) -> tuple[int, Path]:
+def _new_attempt_root(
+    task_root: Path, *, allow_existing_manifest: bool = False
+) -> tuple[int, Path]:
     if task_root.is_symlink():
         raise RuntimeError(f"Task root cannot be a symbolic link: {task_root}")
     if task_root.exists():
+        allowed = {"attempts"}
+        if allow_existing_manifest:
+            allowed.add("task_manifest.json")
         unexpected = [
-            child for child in task_root.iterdir() if child.name != "attempts"
+            child for child in task_root.iterdir() if child.name not in allowed
         ]
         if unexpected:
             raise RuntimeError(
@@ -203,6 +208,7 @@ def run_remesh_task(
     root = _task_root(output_root, task)
     manifest_path = root / "task_manifest.json"
     existing = _validate_existing_manifest(manifest_path)
+    replace_existing_manifest = False
     if existing is not None:
         expected_identity = {
             "simnibs_version": adapter.version,
@@ -221,8 +227,22 @@ def run_remesh_task(
             raise ValueError(
                 f"Existing remesh manifest provenance differs: {manifest_path}"
             )
-        return {**existing, "resumed_valid_output": True}
-    attempt, attempt_root = _new_attempt_root(root)
+        metadata_reader = getattr(adapter, "head_mesh_metadata", None)
+        current_head_contract = metadata_reader() if callable(metadata_reader) else {}
+        existing_head_contract = existing.get("head_mesh_provenance")
+        if current_head_contract and (
+            not isinstance(existing_head_contract, Mapping)
+            or any(
+                existing_head_contract.get(key) != value
+                for key, value in current_head_contract.items()
+            )
+        ):
+            replace_existing_manifest = True
+        else:
+            return {**existing, "resumed_valid_output": True}
+    attempt, attempt_root = _new_attempt_root(
+        root, allow_existing_manifest=replace_existing_manifest
+    )
     events: list[dict[str, object]] = []
     head = adapter.rebuild_head(
         inputs.corrected_segmentation, attempt_root / "head.msh"

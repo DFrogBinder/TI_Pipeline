@@ -135,7 +135,9 @@ the old receipt while constructing a new append-only attempt, and atomically
 promotes a schema-3 receipt only after the installed label, all configured
 montage electrodes, temporary mesh QC, cap hash and temporary-mesh deletion
 have validated. The approved source corrected map is never resampled or
-modified.
+modified. A remesh task is resumable only when its recorded scaffold-manifest
+hash matches the current schema-3 receipt; older outputs remain preserved in
+their attempt directories but are superseded by a new append-only attempt.
 
 ### Recover the initial wave after a false-complete worker
 

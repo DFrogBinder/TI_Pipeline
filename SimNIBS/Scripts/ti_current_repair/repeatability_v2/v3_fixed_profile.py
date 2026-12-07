@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 from pathlib import Path
 import re
 from typing import Mapping
@@ -24,10 +25,16 @@ def _sha256(value: object, label: str) -> str:
     return text
 
 
-def _new_root(value: object, label: str) -> Path:
+def _operational_root(
+    value: object, label: str, *, require_new: bool
+) -> Path:
     path = Path(str(value)).expanduser()
-    if path.exists() or path.is_symlink():
+    if path.is_symlink():
+        raise ValueError(f"{label} cannot be a symbolic link: {path}")
+    if require_new and path.exists():
         raise ValueError(f"{label} must be new and isolated: {path}")
+    if not require_new and path.exists() and not path.is_dir():
+        raise ValueError(f"{label} must be a directory when it exists: {path}")
     return path.resolve(strict=False)
 
 
@@ -59,7 +66,12 @@ class V3FixedProfile:
     log_root: Path
 
     @classmethod
-    def from_mapping(cls, payload: Mapping[str, object]) -> "V3FixedProfile":
+    def from_mapping(
+        cls,
+        payload: Mapping[str, object],
+        *,
+        require_new_roots: bool = True,
+    ) -> "V3FixedProfile":
         if int(payload.get("schema_version", -1)) != 1:
             raise ValueError("schema_version must be 1")
         if str(payload.get("workflow", "")) != WORKFLOW:
@@ -101,7 +113,9 @@ class V3FixedProfile:
             str(payload.get("selection_receipt", ""))
         ).expanduser().resolve(strict=False)
         roots = {
-            label: _new_root(payload.get(label, ""), label)
+            label: _operational_root(
+                payload.get(label, ""), label, require_new=require_new_roots
+            )
             for label in ("cache_root", "output_root", "campaign_root", "log_root")
         }
         root_values = list(roots.items())
@@ -168,3 +182,20 @@ class V3FixedProfile:
     @property
     def expected_component_solves(self) -> int:
         return self.expected_simulations * 2
+
+
+def load_v3_fixed_profile(
+    path: Path, *, require_new_roots: bool = True
+) -> V3FixedProfile:
+    candidate = path.expanduser()
+    if candidate.is_symlink() or not candidate.is_file():
+        raise FileNotFoundError(f"Missing or unsafe v3 fixed profile: {candidate}")
+    try:
+        payload = json.loads(candidate.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        raise ValueError(f"Unreadable v3 fixed profile: {candidate}") from error
+    if not isinstance(payload, Mapping):
+        raise ValueError(f"V3 fixed profile must contain a JSON object: {candidate}")
+    return V3FixedProfile.from_mapping(
+        payload, require_new_roots=require_new_roots
+    )

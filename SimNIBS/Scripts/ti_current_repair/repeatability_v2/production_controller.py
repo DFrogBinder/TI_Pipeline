@@ -29,9 +29,12 @@ class WaveJob:
     memory_gb: int
     walltime: str
     depends_on: tuple[str, ...] = ()
+    array_indices: tuple[int, ...] | None = None
 
     @property
     def task_count(self) -> int:
+        if self.array_indices is not None:
+            return len(self.array_indices)
         return self.array_end - self.array_start + 1
 
 
@@ -58,6 +61,30 @@ class ReceiptRow:
     stage: str
     job_id: str
     dependency: str
+
+
+@dataclass(frozen=True)
+class ControllerContract:
+    simnibs_module: str
+    expected_version: str
+    environment_prefix: str
+    job_name_prefix: str
+
+    def __post_init__(self) -> None:
+        if not self.simnibs_module or not self.expected_version:
+            raise ValueError("Controller SimNIBS contract cannot be blank")
+        if re.fullmatch(r"[A-Z][A-Z0-9_]*", self.environment_prefix) is None:
+            raise ValueError("Controller environment prefix is invalid")
+        if re.fullmatch(r"[A-Za-z0-9_-]+", self.job_name_prefix) is None:
+            raise ValueError("Controller job-name prefix is invalid")
+
+
+DEFAULT_CONTROLLER_CONTRACT = ControllerContract(
+    simnibs_module="SimNIBS/4.6.0-foss-2025b",
+    expected_version="4.6.0",
+    environment_prefix="V2",
+    job_name_prefix="repv2",
+)
 
 
 def _job(
@@ -361,11 +388,16 @@ def submit_wave(
     worker_script: Path,
     log_root: Path | None = None,
     command_runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    stage_plan: tuple[StageSpec, ...] | None = None,
+    sbatch_options: dict[str, object] | None = None,
 ) -> dict[str, str]:
     """Submit one wave and persist every accepted job before continuing."""
 
     existing = read_submission_receipt(receipt_path)
-    stages = {stage.name: stage for stage in build_production_stage_plan()}
+    stages = {
+        stage.name: stage
+        for stage in (stage_plan or build_production_stage_plan())
+    }
     accepted: dict[str, str] = {
         job.receipt_key: existing[job.receipt_key].job_id
         for job in wave.jobs
@@ -387,14 +419,22 @@ def submit_wave(
                         f"{existing[job.receipt_key].dependency!r} != {dependency!r}"
                     )
                 continue
+            array_options: dict[str, object] = {}
+            if job.array_indices is not None:
+                array_options["array_indices"] = job.array_indices
+            else:
+                array_options.update(
+                    array_start=job.array_start,
+                    array_end=job.array_end,
+                )
             command = build_sbatch_command(
                 stage=stages[job.worker_stage],
                 worker_script=worker_script,
                 dependency_job_ids=dependency_ids,
                 profile=profile,
-                array_start=job.array_start,
-                array_end=job.array_end,
                 log_root=log_root,
+                **array_options,
+                **(sbatch_options or {}),
             )
             result = command_runner(
                 command, check=True, capture_output=True, text=True
@@ -440,9 +480,10 @@ def build_controller_command(
     python_bin: str,
     dependency_job_ids: tuple[str, ...],
     worker_script: Path | None = None,
+    contract: ControllerContract = DEFAULT_CONTROLLER_CONTRACT,
 ) -> list[str]:
-    if simnibs_module != "SimNIBS/4.6.0-foss-2025b":
-        raise ValueError("Controller requires SimNIBS/4.6.0-foss-2025b")
+    if simnibs_module != contract.simnibs_module:
+        raise ValueError(f"Controller requires {contract.simnibs_module}")
     if any(not value.isdigit() for value in dependency_job_ids):
         raise ValueError("Controller dependencies must be numeric Slurm job IDs")
     controller_path = controller_script.resolve()
@@ -451,16 +492,17 @@ def build_controller_command(
         if worker_script is not None
         else controller_path.with_name("worker.slurm")
     )
+    prefix = contract.environment_prefix
     exported = {
-        "V2_PROFILE": str(profile_path.resolve()),
-        "V2_SUBMISSION_RECEIPT": str(receipt_path.resolve()),
-        "V2_COMPLETED_WAVE": wave.key,
-        "V2_LOG_ROOT": str(log_root.resolve()),
-        "V2_PIPELINE_DIR": str(Path(__file__).resolve().parents[2]),
-        "V2_WORKER_SCRIPT": str(worker_path),
-        "V2_CONTROLLER_SCRIPT": str(controller_path),
+        f"{prefix}_PROFILE": str(profile_path.resolve()),
+        f"{prefix}_SUBMISSION_RECEIPT": str(receipt_path.resolve()),
+        f"{prefix}_COMPLETED_WAVE": wave.key,
+        f"{prefix}_LOG_ROOT": str(log_root.resolve()),
+        f"{prefix}_PIPELINE_DIR": str(Path(__file__).resolve().parents[2]),
+        f"{prefix}_WORKER_SCRIPT": str(worker_path),
+        f"{prefix}_CONTROLLER_SCRIPT": str(controller_path),
         "SIMNIBS_MODULE": simnibs_module,
-        "EXPECTED_SIMNIBS_VERSION": "4.6.0",
+        "EXPECTED_SIMNIBS_VERSION": contract.expected_version,
         "PYTHON_BIN": python_bin,
     }
     if any("," in value for value in exported.values()):
@@ -472,9 +514,9 @@ def build_controller_command(
         "--cpus-per-task=1",
         "--mem=8G",
         "--time=02:00:00",
-        f"--job-name=repv2-controller-{wave.key}",
-        f"--output={log_root.resolve()}/repv2-controller-%j.out",
-        f"--error={log_root.resolve()}/repv2-controller-%j.err",
+        f"--job-name={contract.job_name_prefix}-controller-{wave.key}",
+        f"--output={log_root.resolve()}/{contract.job_name_prefix}-controller-%j.out",
+        f"--error={log_root.resolve()}/{contract.job_name_prefix}-controller-%j.err",
         "--export=ALL," + ",".join(f"{key}={value}" for key, value in exported.items()),
         str(controller_path),
     ]
@@ -496,6 +538,7 @@ def attach_wave_controller(
     worker_script: Path | None = None,
     controller_receipt_key: str | None = None,
     command_runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    contract: ControllerContract = DEFAULT_CONTROLLER_CONTRACT,
 ) -> dict[str, str]:
     if not wave.attach_controller:
         raise ValueError(f"Wave does not use a continuation controller: {wave.key}")
@@ -522,6 +565,7 @@ def attach_wave_controller(
         python_bin=python_bin,
         dependency_job_ids=dependencies,
         worker_script=worker_script,
+        contract=contract,
     )
     try:
         result = command_runner(command, check=True, capture_output=True, text=True)
@@ -555,10 +599,12 @@ def attach_missing_controller(
     python_bin: str,
     worker_script: Path | None = None,
     command_runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    wave_plan: tuple[WaveSpec, ...] | None = None,
+    contract: ControllerContract = DEFAULT_CONTROLLER_CONTRACT,
 ) -> dict[str, str]:
     rows = read_submission_receipt(receipt_path)
     candidates = []
-    for wave in build_production_wave_plan():
+    for wave in wave_plan or build_production_wave_plan():
         if not wave.attach_controller:
             continue
         if all(job.receipt_key in rows for job in wave.jobs) and _controller_receipt_key(
@@ -581,6 +627,7 @@ def attach_missing_controller(
         wait_for_wave_jobs=False,
         worker_script=worker_script,
         command_runner=command_runner,
+        contract=contract,
     )
 
 
@@ -596,10 +643,12 @@ def retry_failed_controller(
     failed_controller_job_id: str,
     worker_script: Path | None = None,
     command_runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    wave_plan: tuple[WaveSpec, ...] | None = None,
+    contract: ControllerContract = DEFAULT_CONTROLLER_CONTRACT,
 ) -> dict[str, str]:
     """Append a distinct immediate retry for one explicitly identified controller."""
 
-    waves = {wave.key: wave for wave in build_production_wave_plan()}
+    waves = {wave.key: wave for wave in (wave_plan or build_production_wave_plan())}
     if completed_wave_key not in waves:
         raise ValueError(f"Unknown completed wave: {completed_wave_key}")
     wave = waves[completed_wave_key]
@@ -637,6 +686,7 @@ def retry_failed_controller(
         worker_script=worker_script,
         controller_receipt_key=retry_key,
         command_runner=command_runner,
+        contract=contract,
     )
     return {
         **result,
@@ -650,11 +700,12 @@ def resume_campaign_submission(
     receipt_path: Path,
     attach_controller: Callable[[WaveSpec], object],
     release_wave: Callable[[WaveSpec], object],
+    wave_plan: tuple[WaveSpec, ...] | None = None,
 ) -> dict[str, object]:
     """Resume the first incomplete wave without duplicating recorded stages."""
 
     rows = read_submission_receipt(receipt_path)
-    waves = build_production_wave_plan()
+    waves = wave_plan or build_production_wave_plan()
     allowed = {key for wave in waves for key in _wave_receipt_keys(wave)}
     retry_patterns = tuple(
         re.compile(rf"^controller_retry_[0-9]{{3}}_after_{re.escape(wave.key)}$")
@@ -725,6 +776,9 @@ def release_wave_with_controller(
     simnibs_module: str,
     python_bin: str,
     command_runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    stage_plan: tuple[StageSpec, ...] | None = None,
+    sbatch_options: dict[str, object] | None = None,
+    contract: ControllerContract = DEFAULT_CONTROLLER_CONTRACT,
 ) -> dict[str, object]:
     jobs = submit_wave(
         wave=wave,
@@ -733,6 +787,8 @@ def release_wave_with_controller(
         worker_script=worker_script,
         log_root=log_root,
         command_runner=command_runner,
+        stage_plan=stage_plan,
+        sbatch_options=sbatch_options,
     )
     controller = None
     if wave.attach_controller:
@@ -746,6 +802,7 @@ def release_wave_with_controller(
             python_bin=python_bin,
             worker_script=worker_script,
             command_runner=command_runner,
+            contract=contract,
         )
     return {"wave": wave.key, "jobs": jobs, "controller": controller}
 
@@ -756,10 +813,12 @@ def advance_controller(
     completed_wave_key: str,
     receipt_path: Path,
     release_wave: Callable[[WaveSpec], object],
+    wave_plan: tuple[WaveSpec, ...] | None = None,
+    validate_stage: Callable[[object, str], dict[str, object]] | None = None,
 ) -> dict[str, object]:
     """Validate one completed wave and release exactly its successor."""
 
-    waves = build_production_wave_plan()
+    waves = wave_plan or build_production_wave_plan()
     by_key = {wave.key: index for index, wave in enumerate(waves)}
     if completed_wave_key not in by_key:
         raise ValueError(f"Unknown completed wave: {completed_wave_key}")
@@ -771,9 +830,8 @@ def advance_controller(
         raise ValueError(
             f"Completed wave {completed.key} lacks receipt stages: {missing}"
         )
-    validations = [
-        validate_stage_outputs(profile, job.receipt_key) for job in completed.jobs
-    ]
+    validator = validate_stage or validate_stage_outputs
+    validations = [validator(profile, job.receipt_key) for job in completed.jobs]
     if index + 1 == len(waves):
         return {
             "status": "complete",

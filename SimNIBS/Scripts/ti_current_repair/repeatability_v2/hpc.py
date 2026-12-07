@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from pathlib import Path
+import re
+from typing import Mapping
 
 from .config import CANONICAL_SUBJECTS
 from .orchestration import StageSpec
@@ -80,7 +82,28 @@ def build_sbatch_command(
     array_start: int = 0,
     array_end: int | None = None,
     log_root: Path | None = None,
+    environment_prefix: str = "V2",
+    job_name_prefix: str = "repv2",
+    extra_exports: Mapping[str, str] | None = None,
+    array_indices: tuple[int, ...] | None = None,
 ) -> list[str]:
+    if array_indices is not None:
+        if array_start != 0 or array_end is not None:
+            raise ValueError(
+                "Sparse array indices cannot be combined with an array range"
+            )
+        if not array_indices:
+            raise ValueError("Sparse array indices cannot be empty")
+        indices = tuple(sorted(set(array_indices)))
+        if indices != array_indices:
+            raise ValueError("Sparse array indices must be unique and sorted")
+        if indices[0] < 0 or indices[-1] >= stage.task_count:
+            raise ValueError(
+                f"Sparse array indices are outside stage {stage.name} scope "
+                f"0..{stage.task_count - 1}"
+            )
+    else:
+        indices = ()
     if array_end is None:
         array_end = stage.task_count - 1
     if not 0 <= array_start <= array_end < stage.task_count:
@@ -90,18 +113,41 @@ def build_sbatch_command(
         )
     if not profile.is_absolute():
         profile = profile.resolve()
+    if re.fullmatch(r"[A-Z][A-Z0-9_]*", environment_prefix) is None:
+        raise ValueError("Slurm environment prefix is invalid")
+    if re.fullmatch(r"[A-Za-z0-9_-]+", job_name_prefix) is None:
+        raise ValueError("Slurm job-name prefix is invalid")
     local_array_end = array_end - array_start
-    exports = f"--export=ALL,V2_STAGE={stage.name},V2_PROFILE={profile}"
+    exported = {
+        f"{environment_prefix}_STAGE": stage.name,
+        f"{environment_prefix}_PROFILE": str(profile),
+    }
     if array_start:
-        exports += f",V2_TASK_OFFSET={array_start}"
+        exported[f"{environment_prefix}_TASK_OFFSET"] = str(array_start)
+    for key, value in (extra_exports or {}).items():
+        if re.fullmatch(r"[A-Z][A-Z0-9_]*", str(key)) is None:
+            raise ValueError(f"Invalid Slurm export name: {key!r}")
+        if key in exported:
+            raise ValueError(f"Duplicate Slurm export name: {key}")
+        exported[str(key)] = str(value)
+    if any("," in value for value in exported.values()):
+        raise ValueError("Slurm export values cannot contain commas")
+    exports = "--export=ALL," + ",".join(
+        f"{key}={value}" for key, value in exported.items()
+    )
+    array_spec = (
+        _compact_array_indices(indices)
+        if indices
+        else f"0-{local_array_end}"
+    )
     command = [
         "sbatch",
         "--parsable",
-        f"--array=0-{local_array_end}%{stage.concurrency}",
+        f"--array={array_spec}%{stage.concurrency}",
         f"--cpus-per-task={stage.cpus}",
         f"--mem={stage.memory_gb}G",
         f"--time={stage.walltime}",
-        f"--job-name=repv2-{stage.name}",
+        f"--job-name={job_name_prefix}-{stage.name}",
         exports,
     ]
     if log_root is not None:
@@ -118,3 +164,18 @@ def build_sbatch_command(
         command.append("--dependency=afterok:" + ":".join(dependency_job_ids))
     command.append(str(worker_script))
     return command
+
+
+def _compact_array_indices(indices: tuple[int, ...]) -> str:
+    """Render sorted task indices as a Slurm array without remapping them."""
+
+    ranges: list[str] = []
+    start = previous = indices[0]
+    for value in indices[1:]:
+        if value == previous + 1:
+            previous = value
+            continue
+        ranges.append(str(start) if start == previous else f"{start}-{previous}")
+        start = previous = value
+    ranges.append(str(start) if start == previous else f"{start}-{previous}")
+    return ",".join(ranges)

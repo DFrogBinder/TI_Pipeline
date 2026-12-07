@@ -3,14 +3,21 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
+import subprocess
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
 from ti_current_repair.repeatability_v2.config import CANONICAL_SUBJECTS, TARGETS
+from ti_current_repair.repeatability_v2.cli import build_parser
+from ti_current_repair.repeatability_v2.campaign import current_code_commit
+from ti_current_repair.repeatability_v2.hpc import build_sbatch_command
+from ti_current_repair.repeatability_v2.precision import write_metric_table
 from ti_current_repair.repeatability_v2.production_controller import (
+    ControllerContract,
     append_receipt_row,
+    build_controller_command,
     initialize_submission_receipt,
 )
 from ti_current_repair.repeatability_v2.simnibs_adapter import (
@@ -28,6 +35,14 @@ from ti_current_repair.repeatability_v2.v3_fixed_campaign import (
     validate_v3_source_selection,
 )
 from ti_current_repair.repeatability_v2.v3_fixed_profile import V3FixedProfile
+from ti_current_repair.repeatability_v2.v3_fixed_production import (
+    V3_CONTROLLER_CONTRACT,
+    build_v3_fixed_profile_file,
+    preflight_v3_fixed_campaign,
+    probe_v3_fixed_runtime,
+    recover_v3_stage,
+    release_v3_wave,
+)
 
 
 HARMONIZED_RUNTIME = {
@@ -467,6 +482,20 @@ def test_v3_profile_rejects_existing_output_roots(tmp_path: Path, field: str) ->
         V3FixedProfile.from_mapping(payload)
 
 
+def test_v3_profile_runtime_mode_accepts_only_existing_directories(
+    tmp_path: Path,
+) -> None:
+    payload = _profile_payload(tmp_path)
+    for field in ("cache_root", "output_root", "campaign_root", "log_root"):
+        Path(str(payload[field])).mkdir()
+    profile = V3FixedProfile.from_mapping(payload, require_new_roots=False)
+    assert profile.campaign_root.is_dir()
+    Path(str(payload["log_root"])).rmdir()
+    Path(str(payload["log_root"])).write_text("not a directory", encoding="utf-8")
+    with pytest.raises(ValueError, match="must be a directory"):
+        V3FixedProfile.from_mapping(payload, require_new_roots=False)
+
+
 def test_v3_profile_rejects_wrong_version_or_cohort(tmp_path: Path) -> None:
     payload = _profile_payload(tmp_path)
     payload["simnibs_version"] = "4.6.0"
@@ -784,6 +813,431 @@ def test_v3_fixed_stage_and_wave_plan_is_full_scope_and_qos_safe() -> None:
     ]
     assert [wave.submitted_job_slots for wave in waves] == [21, 801, 801]
     assert waves[-1].jobs[-1].depends_on == ("native_extraction",)
+
+
+def test_v3_sbatch_command_uses_isolated_environment_and_exact_resources(
+    tmp_path: Path,
+) -> None:
+    fixed = build_v3_fixed_stage_plan()[1]
+    command = build_sbatch_command(
+        stage=fixed,
+        worker_script=tmp_path / "worker.slurm",
+        dependency_job_ids=("123",),
+        profile=tmp_path / "profile.json",
+        log_root=tmp_path / "logs",
+        environment_prefix="V3_FIXED",
+        job_name_prefix="repv3-fixed",
+        extra_exports={"V3_FIXED_LOG_ROOT": str(tmp_path / "logs")},
+    )
+    assert "--array=0-799%50" in command
+    assert "--cpus-per-task=8" in command
+    assert "--mem=32G" in command
+    assert "--time=08:00:00" in command
+    assert "--job-name=repv3-fixed-fixed_simulation" in command
+    export = next(value for value in command if value.startswith("--export="))
+    assert "V3_FIXED_STAGE=fixed_simulation" in export
+    assert f"V3_FIXED_PROFILE={tmp_path / 'profile.json'}" in export
+    assert f"V3_FIXED_LOG_ROOT={tmp_path / 'logs'}" in export
+    assert "V2_STAGE=" not in export
+
+
+def test_v3_controller_command_uses_exact_326_contract(tmp_path: Path) -> None:
+    contract = ControllerContract(
+        simnibs_module="SimNIBS/3.2.6-foss-2023a",
+        expected_version="3.2.6",
+        environment_prefix="V3_FIXED",
+        job_name_prefix="repv3-fixed",
+    )
+    command = build_controller_command(
+        wave=build_v3_fixed_wave_plan()[0],
+        receipt_path=tmp_path / "receipt.tsv",
+        profile_path=tmp_path / "profile.json",
+        controller_script=tmp_path / "controller.slurm",
+        log_root=tmp_path / "logs",
+        simnibs_module="SimNIBS/3.2.6-foss-2023a",
+        python_bin="python",
+        dependency_job_ids=("123",),
+        worker_script=tmp_path / "worker.slurm",
+        contract=contract,
+    )
+    assert "--job-name=repv3-fixed-controller-cache_preparation" in command
+    assert "--dependency=afterok:123" in command
+    export = next(value for value in command if value.startswith("--export="))
+    assert "V3_FIXED_COMPLETED_WAVE=cache_preparation" in export
+    assert "V3_FIXED_PROFILE=" in export
+    assert "V3_FIXED_SUBMISSION_RECEIPT=" in export
+    assert "EXPECTED_SIMNIBS_VERSION=3.2.6" in export
+    assert "V2_PROFILE=" not in export
+
+
+def test_v3_sparse_recovery_array_preserves_original_task_indices(
+    tmp_path: Path,
+) -> None:
+    fixed = build_v3_fixed_stage_plan()[1]
+    command = build_sbatch_command(
+        stage=fixed,
+        worker_script=tmp_path / "worker.slurm",
+        dependency_job_ids=(),
+        profile=tmp_path / "profile.json",
+        log_root=tmp_path / "logs",
+        environment_prefix="V3_FIXED",
+        job_name_prefix="repv3-fixed",
+        array_indices=(0, 4, 5, 6, 799),
+    )
+    assert "--array=0,4-6,799%50" in command
+    export = next(value for value in command if value.startswith("--export="))
+    assert "V3_FIXED_TASK_OFFSET=" not in export
+
+
+def test_v3_wave_release_uses_only_v3_environment_and_exact_runtime(
+    tmp_path: Path,
+) -> None:
+    receipt = tmp_path / "submitted_job_ids.tsv"
+    initialize_submission_receipt(receipt)
+    commands: list[list[str]] = []
+
+    def run(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        commands.append(command)
+        return subprocess.CompletedProcess(command, 0, stdout=f"{900 + len(commands)}\n")
+
+    result = release_v3_wave(
+        wave=build_v3_fixed_wave_plan()[0],
+        receipt_path=receipt,
+        profile_path=tmp_path / "profile.json",
+        worker_script=tmp_path / "worker.slurm",
+        controller_script=tmp_path / "controller.slurm",
+        log_root=tmp_path / "logs",
+        python_bin="python",
+        command_runner=run,
+    )
+    assert result["wave"] == "cache_preparation"
+    assert len(commands) == 2
+    worker_export = next(
+        value for value in commands[0] if value.startswith("--export=")
+    )
+    controller_export = next(
+        value for value in commands[1] if value.startswith("--export=")
+    )
+    assert "V3_FIXED_STAGE=cache_preparation" in worker_export
+    assert "V2_STAGE=" not in worker_export
+    assert "SIMNIBS_MODULE=SimNIBS/3.2.6-foss-2023a" in worker_export
+    assert "V3_FIXED_COMPLETED_WAVE=cache_preparation" in controller_export
+    assert "EXPECTED_SIMNIBS_VERSION=3.2.6" in controller_export
+    assert V3_CONTROLLER_CONTRACT.expected_version == "3.2.6"
+
+
+def test_v3_recovery_submits_only_audited_invalid_indices_and_new_receipts(
+    tmp_path: Path,
+) -> None:
+    receipt = tmp_path / "submitted_job_ids.tsv"
+    receipt.write_text(
+        "stage\tjob_id\tdependency\n"
+        "cache_preparation\t100\t\n"
+        "controller_after_cache_preparation\t101\tafterok:100\n"
+        "fixed_simulation\t200\t\n"
+        "controller_after_fixed_simulation\t201\tafterok:200\n",
+        encoding="utf-8",
+    )
+    commands: list[list[str]] = []
+
+    def run(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        commands.append(command)
+        return subprocess.CompletedProcess(command, 0, stdout=f"{300 + len(commands)}\n")
+
+    result = recover_v3_stage(
+        profile=SimpleNamespace(),
+        stage="fixed_simulation",
+        failed_controller_job_id="201",
+        receipt_path=receipt,
+        profile_path=tmp_path / "profile.json",
+        worker_script=tmp_path / "worker.slurm",
+        controller_script=tmp_path / "controller.slurm",
+        log_root=tmp_path / "logs",
+        python_bin="python",
+        audit_function=lambda _profile, _stage: {
+            "stage": "fixed_simulation",
+            "invalid_indices": [4, 5, 6, 799],
+            "reasons": {"4": "missing manifest"},
+        },
+        command_runner=run,
+    )
+    assert result["invalid_indices"] == [4, 5, 6, 799]
+    assert "--array=4-6,799%50" in commands[0]
+    assert "--dependency=afterok:301" in commands[1]
+    rows = receipt.read_text(encoding="utf-8")
+    assert "fixed_simulation_recovery_001\t301\t" in rows
+    assert (
+        "controller_recovery_001_after_fixed_simulation\t302\tafterok:301"
+        in rows
+    )
+    assert "fixed_simulation\t200\t" in rows
+
+
+def test_v3_cli_exposes_guarded_production_actions() -> None:
+    parser = build_parser()
+    stage = parser.parse_args(
+        [
+            "v3-fixed",
+            "run-stage",
+            "--profile",
+            "/profile.json",
+            "--stage",
+            "fixed_simulation",
+            "--task-index",
+            "799",
+        ]
+    )
+    assert (stage.command, stage.v3_command, stage.task_index) == (
+        "v3-fixed",
+        "run-stage",
+        799,
+    )
+    recovery = parser.parse_args(
+        [
+            "v3-fixed",
+            "resume",
+            "--profile",
+            "/profile.json",
+            "--receipt",
+            "/receipt.tsv",
+            "--log-root",
+            "/logs",
+            "--recover-stage",
+            "fixed_simulation",
+            "--failed-controller-job-id",
+            "123",
+        ]
+    )
+    assert recovery.recover_stage == "fixed_simulation"
+
+
+def test_v3_slurm_scripts_preserve_exact_runtime_and_bounded_retry() -> None:
+    root = Path(__file__).resolve().parents[1] / "v3_fixed_hpc"
+    submit = (root / "submit.sh").read_text(encoding="utf-8")
+    worker = (root / "worker.slurm").read_text(encoding="utf-8")
+    controller = (root / "controller.slurm").read_text(encoding="utf-8")
+    assert "SimNIBS/3.2.6-foss-2023a" in submit
+    assert "submit-full-800-fixed" in submit
+    assert "activate_compat.sh" in submit
+    assert "V3_FIXED_STAGE" in worker
+    assert "SLURM_RESTART_COUNT" in worker
+    assert "scontrol requeue" in worker
+    assert "activate_compat.sh" in worker
+    assert "--open-mode=append" in worker
+    assert "V3_FIXED_COMPLETED_WAVE" in controller
+    assert "activate_compat.sh" in controller
+    assert "matlab" not in (submit + worker + controller).casefold()
+
+
+def _write_v3_preflight_fixture(tmp_path: Path) -> tuple[Path, Path, dict[str, object]]:
+    dataset = tmp_path / "dataset"
+    metrics, remesh_geometry = _write_full_source_inventory(dataset)
+    metrics = [
+        {
+            **row,
+            "roi_mean_v_per_m": float(row["repeat"]),
+            "roi_p95_v_per_m": float(row["repeat"]),
+            "achieved_roi_volume_mm3": 100.0,
+            "finite_volume_mm3": 100.0,
+            "finite_volume_fraction": 1.0,
+        }
+        for row in metrics
+    ]
+    consolidation = dataset / "_consolidation" / "complete.json"
+    consolidation.parent.mkdir(parents=True)
+    consolidation.write_text('{"status":"complete"}\n', encoding="utf-8")
+    selection_root = tmp_path / "selection"
+    selection_root.mkdir()
+    table_records: dict[str, dict[str, object]] = {}
+    selection_tables: dict[str, str] = {}
+    for target in TARGETS:
+        path = selection_root / f"{target}.csv"
+        rows = [row for row in metrics if row["target"] == target]
+        write_metric_table(path, rows)
+        key = f"{target}/remesh/ti_target"
+        table_records[key] = {
+            "path": path.name,
+            "rows": 400,
+            "sha256": _sha256(path),
+        }
+        selection_tables[target] = str(path)
+    geometry = [
+        *remesh_geometry,
+        *[{**row, "condition": "fixed_mesh"} for row in remesh_geometry],
+    ]
+    geometry_path = selection_root / "geometry_audit.csv"
+    write_metric_table(geometry_path, geometry)
+    selection_receipt = selection_root / "receipt.json"
+    selection_receipt.write_text(
+        json.dumps(
+            {
+                "status": "complete",
+                "workflow": "historical_component_analysis_collection",
+                "version": "simnibs326",
+                "analysis_version": "simnibs326",
+                "simnibs_version": "3.2.6",
+                "preliminary": True,
+                "source_outputs_modified": False,
+                "tables": table_records,
+                "geometry_audit": {
+                    "path": geometry_path.name,
+                    "rows": 3200,
+                    "sha256": _sha256(geometry_path),
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    payload = _profile_payload(tmp_path)
+    payload.update(
+        dataset_root=str(dataset),
+        dataset_completion_receipt_sha256=_sha256(consolidation),
+        selection_receipt=str(selection_receipt),
+        selection_receipt_sha256=_sha256(selection_receipt),
+        selection_tables=selection_tables,
+        geometry_audit_table=str(geometry_path),
+    )
+    for subject, raw in payload["atlas_paths"].items():
+        atlas = Path(str(raw))
+        atlas.parent.mkdir(parents=True, exist_ok=True)
+        atlas.write_text(f"atlas:{subject}", encoding="utf-8")
+        payload["atlas_sha256"][subject] = _sha256(atlas)
+    profile_path = tmp_path / "v3_profile.json"
+    profile_path.write_text(json.dumps(payload), encoding="utf-8")
+    evidence_path = tmp_path / "v3_runtime_evidence.json"
+    evidence_path.write_text(
+        json.dumps(
+            {
+                "status": "ready",
+                "workflow": "simnibs326_exact_fixed_geometry_v1_runtime_probe",
+                "operational_profile": str(profile_path.resolve()),
+                "operational_profile_sha256": _sha256(profile_path),
+                "code_commit": current_code_commit(),
+                "simnibs_module": "SimNIBS/3.2.6-foss-2023a",
+                "simnibs_version": "3.2.6",
+                "existing_mesh_solver": {"status": "ready"},
+                "native_float64_round_trip": True,
+                "maximum_envelope_fixture": True,
+                "production_solve_invoked": False,
+                "source_inventory": {
+                    "ti_meshes": 800,
+                    "component_meshes": 1600,
+                    "source_manifests": 800,
+                },
+                "available_storage_bytes": 2,
+                "required_storage_bytes": 1,
+            }
+        ),
+        encoding="utf-8",
+    )
+    return profile_path, evidence_path, payload
+
+
+def test_v3_preflight_hashes_full_scope_and_creates_no_production_root(
+    tmp_path: Path,
+) -> None:
+    profile_path, evidence_path, payload = _write_v3_preflight_fixture(tmp_path)
+    scripts = Path(__file__).resolve().parents[1] / "v3_fixed_hpc"
+    result = preflight_v3_fixed_campaign(
+        profile_path=profile_path,
+        evidence_path=evidence_path,
+        worker_script=scripts / "worker.slurm",
+        controller_script=scripts / "controller.slurm",
+    )
+    assert result["status"] == "ready"
+    assert result["fixed_simulations"] == 800
+    assert result["component_solves"] == 1600
+    assert result["electrode_placement_invoked"] is False
+    for field in ("cache_root", "output_root", "campaign_root", "log_root"):
+        assert not Path(str(payload[field])).exists()
+
+
+def test_v3_profile_builder_hashes_sources_and_writes_outside_new_roots(
+    tmp_path: Path,
+) -> None:
+    source_profile, _evidence, payload = _write_v3_preflight_fixture(tmp_path)
+    source_profile.unlink()
+    generated = tmp_path / "generated" / "operational_profile.json"
+    result = build_v3_fixed_profile_file(
+        dataset_root=Path(str(payload["dataset_root"])),
+        selection_receipt=Path(str(payload["selection_receipt"])),
+        atlas_root=Path(str(next(iter(payload["atlas_paths"].values())))).parent,
+        cache_root=Path(str(payload["cache_root"])),
+        output_root=Path(str(payload["output_root"])),
+        campaign_root=Path(str(payload["campaign_root"])),
+        log_root=Path(str(payload["log_root"])),
+        profile_output=generated,
+    )
+    assert result["status"] == "ready"
+    assert result["source_inventory"] == {
+        "ti_meshes": 800,
+        "component_meshes": 1600,
+        "source_manifests": 800,
+    }
+    written = json.loads(generated.read_text(encoding="utf-8"))
+    assert written["dataset_completion_receipt_sha256"] == _sha256(
+        Path(str(payload["dataset_root"])) / "_consolidation" / "complete.json"
+    )
+    assert result["profile_sha256"] == _sha256(generated)
+
+
+def test_v3_runtime_probe_checks_apis_and_round_trip_without_fem(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    profile_path, _evidence_path, payload = _write_v3_preflight_fixture(tmp_path)
+    monkeypatch.setitem(
+        __import__("sys").modules,
+        "simnibs",
+        SimpleNamespace(__version__="3.2.6"),
+    )
+
+    class Fem:
+        @staticmethod
+        def tdcs(mesh, cond, currents, electrode_surface_tags):
+            raise AssertionError("runtime probe must not run FEM")
+
+        @staticmethod
+        def calc_fields(potential, fields, cond):
+            raise AssertionError("runtime probe must not calculate fields")
+
+    mesh = SimpleNamespace(
+        field={
+            "E": SimpleNamespace(
+                value=np.asarray([[1.0, 2.0, 3.0]], dtype=np.float64)
+            )
+        }
+    )
+
+    class MeshIO:
+        @staticmethod
+        def read_msh(_path: str):
+            return mesh
+
+        @staticmethod
+        def write_msh(_mesh: object, path: str) -> None:
+            Path(path).write_text("round trip", encoding="utf-8")
+
+    adapter = SimpleNamespace(
+        fem=Fem,
+        mesh_io=MeshIO,
+        geometry_sha256=lambda _path: "a" * 64,
+    )
+    evidence = tmp_path / "runtime_probe.json"
+    result = probe_v3_fixed_runtime(
+        profile_path=profile_path,
+        evidence_output=evidence,
+        required_storage_bytes=1,
+        adapter_factory=lambda: adapter,
+    )
+    assert result["status"] == "ready"
+    assert result["production_solve_invoked"] is False
+    assert result["native_float64_round_trip"] is True
+    assert result["source_inventory"] == {
+        "ti_meshes": 800,
+        "component_meshes": 1600,
+        "source_manifests": 800,
+    }
+    assert not Path(str(payload["output_root"])).exists()
 
 
 def _validation_records() -> tuple[list[dict], list[dict], list[dict]]:

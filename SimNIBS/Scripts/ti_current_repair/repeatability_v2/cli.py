@@ -81,12 +81,80 @@ def build_parser() -> argparse.ArgumentParser:
             controller.add_argument("--completed-wave", required=True)
         if name == "retry-controller":
             controller.add_argument("--failed-controller-job-id", required=True)
+    _add_v3_fixed_parser(subparsers)
     return parser
+
+
+def _add_v3_fixed_parser(
+    subparsers: argparse._SubParsersAction,
+) -> None:
+    v3 = subparsers.add_parser(
+        "v3-fixed",
+        help="guarded SimNIBS 3.2.6 exact fixed-geometry campaign",
+    )
+    actions = v3.add_subparsers(dest="v3_command", required=True)
+    prepare = actions.add_parser("prepare-profile")
+    prepare.add_argument("--dataset-root", required=True)
+    prepare.add_argument("--selection-receipt", required=True)
+    prepare.add_argument("--atlas-root", required=True)
+    prepare.add_argument("--cache-root", required=True)
+    prepare.add_argument("--output-root", required=True)
+    prepare.add_argument("--campaign-root", required=True)
+    prepare.add_argument("--log-root", required=True)
+    prepare.add_argument("--profile-output", required=True)
+    probe = actions.add_parser("probe-runtime")
+    probe.add_argument("--profile", required=True)
+    probe.add_argument("--evidence-output", required=True)
+    probe.add_argument("--required-storage-bytes", required=True, type=int)
+    preflight_parser = actions.add_parser("preflight")
+    preflight_parser.add_argument("--profile", required=True)
+    preflight_parser.add_argument("--evidence", required=True)
+    worker = actions.add_parser("run-stage")
+    worker.add_argument("--profile", required=True)
+    worker.add_argument("--stage", required=True)
+    worker.add_argument("--task-index", required=True, type=int)
+    validate = actions.add_parser("validate-campaign")
+    validate.add_argument("--profile", required=True)
+    defaults = Path(__file__).resolve().parent / "v3_fixed_hpc"
+    for name in (
+        "initial-submit",
+        "resume",
+        "retry-controller",
+        "advance-controller",
+    ):
+        controller = actions.add_parser(name)
+        controller.add_argument("--profile", required=True)
+        controller.add_argument("--receipt", required=True)
+        controller.add_argument("--log-root", required=True)
+        controller.add_argument("--python-bin", default="python")
+        controller.add_argument(
+            "--worker-script", default=str(defaults / "worker.slurm")
+        )
+        controller.add_argument(
+            "--controller-script", default=str(defaults / "controller.slurm")
+        )
+        if name in {"retry-controller", "advance-controller"}:
+            controller.add_argument("--completed-wave", required=True)
+        if name == "retry-controller":
+            controller.add_argument("--failed-controller-job-id", required=True)
+        if name == "resume":
+            controller.add_argument(
+                "--recover-stage",
+                choices=(
+                    "cache_preparation",
+                    "fixed_simulation",
+                    "native_extraction",
+                    "final_validation",
+                ),
+            )
+            controller.add_argument("--failed-controller-job-id")
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    if args.command == "preflight":
+    if args.command == "v3-fixed":
+        result = _v3_fixed_main(args)
+    elif args.command == "preflight":
         profile_path = Path(args.profile).expanduser().resolve(strict=True)
         profile = load_profile(profile_path)
         requested = Path(args.output_root).expanduser().resolve(strict=False)
@@ -257,3 +325,96 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
     print(json.dumps(result, indent=2, sort_keys=True, allow_nan=False))
     return 0
+
+
+def _v3_fixed_main(args: argparse.Namespace) -> dict[str, object]:
+    from .v3_fixed_production import (
+        advance_v3_controller,
+        build_v3_fixed_profile_file,
+        initial_v3_submission,
+        preflight_v3_fixed_campaign,
+        probe_v3_fixed_runtime,
+        recover_v3_stage,
+        resume_v3_submission,
+        retry_v3_controller,
+        run_v3_stage,
+        validate_v3_completed_campaign,
+    )
+    from .v3_fixed_profile import load_v3_fixed_profile
+
+    command = args.v3_command
+    if command == "prepare-profile":
+        return build_v3_fixed_profile_file(
+            dataset_root=Path(args.dataset_root),
+            selection_receipt=Path(args.selection_receipt),
+            atlas_root=Path(args.atlas_root),
+            cache_root=Path(args.cache_root),
+            output_root=Path(args.output_root),
+            campaign_root=Path(args.campaign_root),
+            log_root=Path(args.log_root),
+            profile_output=Path(args.profile_output),
+        )
+    profile_path = Path(args.profile).expanduser().resolve(strict=True)
+    if command == "probe-runtime":
+        return probe_v3_fixed_runtime(
+            profile_path=profile_path,
+            evidence_output=Path(args.evidence_output).expanduser().resolve(
+                strict=False
+            ),
+            required_storage_bytes=args.required_storage_bytes,
+        )
+    if command == "preflight":
+        defaults = Path(__file__).resolve().parent / "v3_fixed_hpc"
+        return preflight_v3_fixed_campaign(
+            profile_path=profile_path,
+            evidence_path=Path(args.evidence).expanduser().resolve(strict=True),
+            worker_script=defaults / "worker.slurm",
+            controller_script=defaults / "controller.slurm",
+        )
+    profile = load_v3_fixed_profile(
+        profile_path, require_new_roots=False
+    )
+    if command == "run-stage":
+        return run_v3_stage(profile, args.stage, args.task_index)
+    if command == "validate-campaign":
+        return validate_v3_completed_campaign(profile)
+
+    receipt = Path(args.receipt).expanduser().resolve(strict=False)
+    log_root = Path(args.log_root).expanduser().resolve(strict=False)
+    worker_script = Path(args.worker_script).expanduser().resolve(strict=True)
+    controller_script = Path(args.controller_script).expanduser().resolve(strict=True)
+    expected_receipt = profile.campaign_root / "submitted_job_ids.tsv"
+    if receipt != expected_receipt or log_root != profile.log_root:
+        raise ValueError(
+            "V3 receipt or log root differs from the operational profile"
+        )
+    common = {
+        "receipt_path": receipt,
+        "profile_path": profile_path,
+        "worker_script": worker_script,
+        "controller_script": controller_script,
+        "log_root": log_root,
+        "python_bin": args.python_bin,
+    }
+    if command == "initial-submit":
+        return initial_v3_submission(**common)
+    if command == "resume":
+        if args.recover_stage:
+            return recover_v3_stage(
+                profile=profile,
+                stage=args.recover_stage,
+                failed_controller_job_id=args.failed_controller_job_id,
+                **common,
+            )
+        return resume_v3_submission(**common)
+    if command == "retry-controller":
+        return retry_v3_controller(
+            **common,
+            completed_wave_key=args.completed_wave,
+            failed_controller_job_id=args.failed_controller_job_id,
+        )
+    return advance_v3_controller(
+        profile=profile,
+        completed_wave_key=args.completed_wave,
+        **common,
+    )

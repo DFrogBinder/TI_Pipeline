@@ -36,6 +36,75 @@ optimizer atlas for both SimNIBS 3.2.6 and 4.0.1. The expected default is
 A missing atlas or native target-support mismatch fails during the read-only
 preflight. HPC execution remains user-only.
 
+## SimNIBS 3.2.6 exact fixed-geometry replacement
+
+The v3 replacement is a separate, fail-closed campaign over the harmonised
+corrected-label remesh results. It does not use the native-headreco
+segmentation repetitions. For each of the 20 participant-target cells, the
+nearest native TI target-ROI spatial median (lowest repeat on a tie) selects
+one existing remesh realisation. Its two electrode-augmented component meshes
+are stripped of result fields once and cached. Forty direct existing-mesh FEM
+repetitions then reuse those exact pair-specific geometries. This produces 20
+caches, 800 fixed simulations, 1,600 component solves and 800 TI envelopes;
+segmentation, remeshing and electrode placement are unavailable in this path.
+
+The operational profile pins the consolidated dataset completion receipt,
+the preliminary native-float64 selection tables and receipt, the 1,600-row
+geometry audit, all ten anatomical atlases and four new mutually isolated
+roots. Preliminary historical values are used only to select the cache source;
+all reported replacement metrics are freshly extracted from the new native
+`.msh` outputs. The profile is loaded in new-root mode for the runtime probe
+and preflight, and in existing-root mode only for workers, controllers,
+resumption and final validation.
+
+Create that profile with the audited builder rather than editing JSON by hand:
+
+```bash
+python -m ti_current_repair.repeatability_v2 v3-fixed prepare-profile \
+  --dataset-root /absolute/read-only/consolidated-dataset \
+  --selection-receipt /absolute/read-only/selection/collection_receipt.json \
+  --atlas-root /absolute/read-only/atlases \
+  --cache-root /absolute/new/v3-fixed-cache \
+  --output-root /absolute/new/v3-fixed-native \
+  --campaign-root /absolute/new/v3-fixed-campaign \
+  --log-root /absolute/new/v3-fixed-logs \
+  --profile-output /absolute/config/v3-fixed-profile.json
+```
+
+The builder hashes all 800 TI meshes, 1,600 component meshes, 800 source
+manifests and ten atlases before writing the profile. The profile file itself
+must remain outside the four production roots; none of those roots is created
+by profile preparation.
+
+The user-operated launcher is `v3_fixed_hpc/submit.sh`. Its actions are
+`probe-runtime`, `preflight`, `run`, `resume`, `retry-controller` and
+`validate-campaign`. The exact runtime is `SimNIBS/3.2.6-foss-2023a` plus the
+established `simnibs_326_repeatability/hpc/activate_compat.sh` shim. The
+runtime probe performs no production FEM solve: it verifies existing-mesh
+solver signatures, mesh I/O, native float64 round-trip behaviour, the
+maximum-envelope fixture, the full hash-bound source inventory and available
+storage. Runtime evidence must be written outside all four new production
+roots so that preflight can still prove they are new.
+
+`preflight` creates no campaign artifact and submits no job. `run` reruns that
+preflight and requires the exact token
+`V3_FIXED_RUN_CONFIRMATION=submit-full-800-fixed`. It releases only the
+20-task cache wave and its dependent controller. Subsequent controllers
+validate complete artifacts before releasing the `%50` 800-task fixed wave,
+then the 800-task native extraction and final validator. Fixed tasks retain
+the established 8 CPU, 32 GB and 8 hour settings. Every accepted job ID is
+fsynced immediately to the single profile-bound append-only receipt.
+
+Plain `resume` restores only an incomplete recorded wave or missing
+controller. Artifact recovery additionally requires
+`V3_FIXED_RECOVERY_STAGE`, the confirmation token
+`recover-exact-invalid-indices`, and, for controller-owned cache/fixed waves,
+the latest recorded failed controller job ID. Recovery hashes and validates
+the relevant artifacts, writes a separate audit receipt and submits a sparse
+array containing only the exact invalid task indices. Original job rows,
+attempt directories and append-mode logs remain preserved. A blanket second
+800-task submission under another receipt is not supported.
+
 ## Scientific contract
 
 - Meshing and simulation use SimNIBS 4.6.0 for the canonical 9+1 cohort, two

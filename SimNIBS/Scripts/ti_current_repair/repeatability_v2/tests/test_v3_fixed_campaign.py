@@ -22,6 +22,7 @@ from ti_current_repair.repeatability_v2.v3_fixed_campaign import (
     build_v3_fixed_wave_plan,
     prepare_v3_fixed_caches,
     select_v3_cache_sources,
+    validate_v3_fixed_records,
     validate_v3_source_selection,
 )
 from ti_current_repair.repeatability_v2.v3_fixed_profile import V3FixedProfile
@@ -492,6 +493,82 @@ def test_v3_fixed_stage_and_wave_plan_is_full_scope_and_qos_safe() -> None:
     ]
     assert [wave.submitted_job_slots for wave in waves] == [21, 801, 801]
     assert waves[-1].jobs[-1].depends_on == ("native_extraction",)
+
+
+def _validation_records() -> tuple[list[dict], list[dict], list[dict]]:
+    caches: list[dict] = []
+    tasks: list[dict] = []
+    geometry_rows: list[dict] = []
+    for target in TARGETS:
+        for subject in CANONICAL_SUBJECTS:
+            hashes = {
+                "1": hashlib.sha256(f"{subject}:{target}:1".encode()).hexdigest(),
+                "2": hashlib.sha256(f"{subject}:{target}:2".encode()).hexdigest(),
+            }
+            caches.append(
+                {
+                    "status": "ready",
+                    "subject": subject,
+                    "target": target,
+                    "geometry_sha256": hashes,
+                    "pair_caches": {"1": "pair1.msh", "2": "pair2.msh"},
+                }
+            )
+            for repeat in range(1, 41):
+                tasks.append(
+                    {
+                        "status": "complete",
+                        "simnibs_version": "3.2.6",
+                        "subject": subject,
+                        "target": target,
+                        "condition": "fixed_mesh",
+                        "repeat": repeat,
+                        "geometry_sha256": hashes,
+                        "component_field_paths": {
+                            "1": f"{subject}-{target}-{repeat}-pair1.msh",
+                            "2": f"{subject}-{target}-{repeat}-pair2.msh",
+                        },
+                        "ti_msh_path": f"{subject}-{target}-{repeat}-TI.msh",
+                        "electrode_placement_invoked": False,
+                    }
+                )
+                for pair in (1, 2):
+                    geometry_rows.append(
+                        {
+                            "subject": subject,
+                            "target": target,
+                            "condition": "fixed_mesh",
+                            "repeat": repeat,
+                            "pair": pair,
+                            "geometry_sha256": hashes[str(pair)],
+                        }
+                    )
+    return caches, tasks, geometry_rows
+
+
+def test_v3_final_validation_requires_exact_fixed_geometry_scope() -> None:
+    caches, tasks, geometry = _validation_records()
+    receipt = validate_v3_fixed_records(caches, tasks, geometry)
+    assert receipt == {
+        "status": "complete",
+        "fixed_caches": 20,
+        "tasks": 800,
+        "component_fields": 1600,
+        "ti_fields": 800,
+        "geometry_rows": 1600,
+        "electrode_placement_events": 0,
+    }
+
+
+def test_v3_final_validation_rejects_placement_or_geometry_drift() -> None:
+    caches, tasks, geometry = _validation_records()
+    tasks[0]["electrode_placement_invoked"] = True
+    with pytest.raises(ValueError, match="electrode placement"):
+        validate_v3_fixed_records(caches, tasks, geometry)
+    caches, tasks, geometry = _validation_records()
+    geometry[-1]["geometry_sha256"] = "f" * 64
+    with pytest.raises(ValueError, match="invariant"):
+        validate_v3_fixed_records(caches, tasks, geometry)
 
 
 def test_shared_submission_receipt_remains_append_only(tmp_path: Path) -> None:

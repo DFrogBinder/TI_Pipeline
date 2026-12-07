@@ -1,9 +1,9 @@
 # SimNIBS 3.2.6 Exact Fixed-Geometry Verification
 
-**Date:** 7 December 2026  
-**Status:** local implementation verified; HPC preflight not yet run; no HPC job submitted  
-**Branch:** `fix/simnibs326-fixed-geometry-v2`  
-**Base:** `f4437e5a5dc2bf1d7f10f52089c9d35506fe163c`  
+**Date:** 7 December 2026
+**Status:** local implementation verified; HPC preflight not yet run; no HPC job submitted
+**Branch:** `fix/simnibs326-fixed-geometry-v2`
+**Base:** `f4437e5a5dc2bf1d7f10f52089c9d35506fe163c`
 **Verified implementation:** `895e4b64562ce278031ee9a8426e0cbef95e3bd5`
 
 ## Decision and scope

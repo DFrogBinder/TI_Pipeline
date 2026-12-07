@@ -56,6 +56,7 @@ def prepare_pair_caches(
     segmentation_policy: str = SEGMENTATION_POLICY,
     segmentation_source_version: str = SEGMENTATION_SOURCE_VERSION,
     source_backend: str | None = None,
+    allow_invalid_cache_recovery: bool = False,
 ) -> dict[str, object]:
     """Remove result fields while retaining exact pair geometry and provenance."""
 
@@ -71,6 +72,8 @@ def prepare_pair_caches(
     if source_backend is not None and remesh_manifest.get("source_backend") != source_backend:
         raise ValueError("Remesh manifest lacks the approved source backend")
     root = cache_root / subject / target
+    if root.is_symlink():
+        raise RuntimeError(f"Fixed cache root cannot be a symbolic link: {root}")
     if root.exists() and any(root.iterdir()):
         manifest_path = root / "cache_manifest.json"
         if manifest_path.is_file():
@@ -109,7 +112,27 @@ def prepare_pair_caches(
                         break
             if valid:
                 return {**existing, "manifest_path": str(manifest_path)}
-        raise RuntimeError(f"Refusing to overwrite incomplete fixed cache: {root}")
+        if not allow_invalid_cache_recovery:
+            raise RuntimeError(f"Refusing to overwrite incomplete fixed cache: {root}")
+        archive_root = cache_root / "_superseded" / subject / target
+        if archive_root.is_symlink():
+            raise RuntimeError(
+                f"Fixed cache archive cannot be a symbolic link: {archive_root}"
+            )
+        archive_root.mkdir(parents=True, exist_ok=True)
+        attempts: list[int] = []
+        for child in archive_root.iterdir():
+            suffix = child.name.removeprefix("attempt_")
+            if (
+                child.is_symlink()
+                or not child.is_dir()
+                or not child.name.startswith("attempt_")
+                or not suffix.isdigit()
+            ):
+                raise RuntimeError(f"Unexpected fixed-cache archive entry: {child}")
+            attempts.append(int(suffix))
+        archive = archive_root / f"attempt_{max(attempts, default=0) + 1:03d}"
+        root.replace(archive)
     root.mkdir(parents=True, exist_ok=True)
     pair_caches: dict[str, str] = {}
     geometry_hashes: dict[str, str] = {}

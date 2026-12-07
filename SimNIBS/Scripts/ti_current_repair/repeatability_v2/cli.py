@@ -113,6 +113,7 @@ def _add_v3_fixed_parser(
     worker.add_argument("--profile", required=True)
     worker.add_argument("--stage", required=True)
     worker.add_argument("--task-index", required=True, type=int)
+    worker.add_argument("--allow-invalid-recovery", action="store_true")
     validate = actions.add_parser("validate-campaign")
     validate.add_argument("--profile", required=True)
     defaults = Path(__file__).resolve().parent / "v3_fixed_hpc"
@@ -375,7 +376,12 @@ def _v3_fixed_main(args: argparse.Namespace) -> dict[str, object]:
         profile_path, require_new_roots=False
     )
     if command == "run-stage":
-        return run_v3_stage(profile, args.stage, args.task_index)
+        return run_v3_stage(
+            profile,
+            args.stage,
+            args.task_index,
+            allow_invalid_recovery=args.allow_invalid_recovery,
+        )
     if command == "validate-campaign":
         return validate_v3_completed_campaign(profile)
 

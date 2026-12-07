@@ -400,6 +400,7 @@ def prepare_v3_cache_task(
     task_index: int,
     *,
     adapter: object | None = None,
+    allow_invalid_cache_recovery: bool = False,
 ) -> dict[str, object]:
     if not 0 <= task_index < 20:
         raise IndexError(f"V3 cache task index outside 0..19: {task_index}")
@@ -413,6 +414,7 @@ def prepare_v3_cache_task(
         [selected],
         cache_root=profile.cache_root,
         adapter=adapter or SimNIBS326Adapter(),
+        allow_invalid_cache_recovery=allow_invalid_cache_recovery,
     )
     if len(caches) != 1:
         raise AssertionError("One v3 cache task must create exactly one cache")
@@ -702,14 +704,21 @@ def run_v3_stage(
     profile: V3FixedProfile,
     stage: str,
     task_index: int,
+    *,
+    allow_invalid_recovery: bool = False,
 ) -> dict[str, object]:
     if stage == "cache_preparation":
-        return prepare_v3_cache_task(profile, task_index)
+        return prepare_v3_cache_task(
+            profile,
+            task_index,
+            allow_invalid_cache_recovery=allow_invalid_recovery,
+        )
     if stage == "fixed_simulation":
         return run_v3_fixed_replacement_task(
             task_index=task_index,
             cache_root=profile.cache_root,
             output_root=profile.output_root,
+            allow_invalid_manifest_recovery=allow_invalid_recovery,
         )
     if stage == "native_extraction":
         return extract_v3_fixed_task(profile, task_index)
@@ -758,6 +767,18 @@ def probe_v3_fixed_runtime(
         raise ValueError("SimNIBS v3 calc_fields signature is incompatible")
     selection = inventory["selections"][0]
     source = Path(str(selection["component_geometry_paths"]["1"]))
+    metadata = adapter.solver_metadata(
+        source,
+        pair=1,
+        stimulation=selection["stimulation"],
+    )
+    if (
+        metadata.get("pair") != 1
+        or metadata.get("electrode_placement_invoked") is not False
+        or not metadata.get("conductivity_by_tag")
+        or metadata.get("electrode_surface_tags") != [2101, 2102]
+    ):
+        raise ValueError("SimNIBS v3 source-mesh solver metadata probe differs")
     source_mesh = adapter.mesh_io.read_msh(str(source))
     source_e = require_float64(source_mesh.field["E"].value, "v3 native E field")
     with tempfile.TemporaryDirectory(prefix="repv3-runtime-") as temporary:
@@ -791,6 +812,12 @@ def probe_v3_fixed_runtime(
         "simnibs_module": SIMNIBS_MODULE,
         "simnibs_version": version,
         "existing_mesh_solver": solver,
+        "source_mesh_metadata_probe": {
+            "pair": 1,
+            "conductivity_tags": len(metadata["conductivity_by_tag"]),
+            "electrode_surface_tags": metadata["electrode_surface_tags"],
+            "electrode_placement_invoked": False,
+        },
         "native_float64_round_trip": True,
         "maximum_envelope_fixture": True,
         "production_solve_invoked": False,
@@ -834,6 +861,15 @@ def preflight_v3_fixed_campaign(
         or evidence.get("simnibs_version") != SIMNIBS_VERSION
         or not isinstance(evidence.get("existing_mesh_solver"), Mapping)
         or evidence["existing_mesh_solver"].get("status") != "ready"
+        or not isinstance(evidence.get("source_mesh_metadata_probe"), Mapping)
+        or evidence["source_mesh_metadata_probe"].get(
+            "electrode_placement_invoked"
+        )
+        is not False
+        or evidence["source_mesh_metadata_probe"].get("electrode_surface_tags")
+        != [2101, 2102]
+        or int(evidence["source_mesh_metadata_probe"].get("conductivity_tags", 0))
+        <= 0
         or evidence.get("native_float64_round_trip") is not True
         or evidence.get("maximum_envelope_fixture") is not True
         or evidence.get("production_solve_invoked") is not False
@@ -904,16 +940,21 @@ V3_CONTROLLER_CONTRACT = ControllerContract(
 )
 
 
-def _v3_sbatch_options(log_root: Path) -> dict[str, object]:
+def _v3_sbatch_options(
+    log_root: Path, *, allow_invalid_recovery: bool = False
+) -> dict[str, object]:
+    extra_exports = {
+        "V3_FIXED_LOG_ROOT": str(log_root.resolve()),
+        "V3_FIXED_PIPELINE_DIR": str(Path(__file__).resolve().parents[2]),
+        "SIMNIBS_MODULE": SIMNIBS_MODULE,
+        "EXPECTED_SIMNIBS_VERSION": SIMNIBS_VERSION,
+    }
+    if allow_invalid_recovery:
+        extra_exports["V3_FIXED_ALLOW_INVALID_RECOVERY"] = "1"
     return {
         "environment_prefix": "V3_FIXED",
         "job_name_prefix": "repv3-fixed",
-        "extra_exports": {
-            "V3_FIXED_LOG_ROOT": str(log_root.resolve()),
-            "V3_FIXED_PIPELINE_DIR": str(Path(__file__).resolve().parents[2]),
-            "SIMNIBS_MODULE": SIMNIBS_MODULE,
-            "EXPECTED_SIMNIBS_VERSION": SIMNIBS_VERSION,
-        },
+        "extra_exports": extra_exports,
     }
 
 
@@ -1320,6 +1361,52 @@ def _latest_controller_job_id(
     return matches[-1]
 
 
+def _v3_recovery_wave(
+    *,
+    stage: str,
+    attempt: int,
+    indices: tuple[int, ...],
+    stages: Mapping[str, object],
+    canonical_wave: WaveSpec,
+) -> WaveSpec:
+    recovery_key = f"{stage}_recovery_{attempt:03d}"
+    spec = stages[stage]
+    jobs = [
+        WaveJob(
+            receipt_key=recovery_key,
+            worker_stage=stage,
+            array_start=min(indices),
+            array_end=max(indices),
+            concurrency=spec.concurrency,
+            cpus=spec.cpus,
+            memory_gb=spec.memory_gb,
+            walltime=spec.walltime,
+            array_indices=indices,
+        )
+    ]
+    if stage == "native_extraction":
+        final_spec = stages["final_validation"]
+        jobs.append(
+            WaveJob(
+                receipt_key=f"final_validation_recovery_{attempt:03d}",
+                worker_stage="final_validation",
+                array_start=0,
+                array_end=0,
+                concurrency=final_spec.concurrency,
+                cpus=final_spec.cpus,
+                memory_gb=final_spec.memory_gb,
+                walltime=final_spec.walltime,
+                depends_on=(recovery_key,),
+            )
+        )
+    return WaveSpec(
+        key=canonical_wave.key,
+        validation_keys=canonical_wave.validation_keys,
+        jobs=tuple(jobs),
+        attach_controller=canonical_wave.attach_controller,
+    )
+
+
 def recover_v3_stage(
     *,
     profile: V3FixedProfile,
@@ -1343,17 +1430,6 @@ def recover_v3_stage(
     }
     if stage not in stages or stage not in wave_by_stage:
         raise ValueError(f"Unknown v3 recovery stage: {stage}")
-    audit = audit_function(profile, stage)
-    raw_indices = audit.get("invalid_indices")
-    if not isinstance(raw_indices, list):
-        raise ValueError("V3 recovery audit lacks invalid_indices")
-    indices = tuple(int(value) for value in raw_indices)
-    if not indices:
-        raise ValueError(
-            f"V3 stage {stage} has no invalid indices; no recovery is permitted"
-        )
-    if indices != tuple(sorted(set(indices))):
-        raise ValueError("V3 recovery indices must be unique and sorted")
     rows = read_submission_receipt(receipt_path)
     if stage not in rows:
         raise ValueError(f"Original v3 stage is not recorded: {stage}")
@@ -1376,43 +1452,125 @@ def recover_v3_stage(
             )
         )
     ]
+    if attempts:
+        latest_attempt = max(attempts)
+        recovery_key = f"{stage}_recovery_{latest_attempt:03d}"
+        if recovery_key in rows:
+            audit_path = receipt_path.with_name(f"{recovery_key}.audit.json")
+            previous_audit = _json_object(audit_path, "v3 recovery audit")
+            raw_indices = previous_audit.get("invalid_indices")
+            if not isinstance(raw_indices, list):
+                raise ValueError("V3 recovery audit lacks invalid_indices")
+            indices = tuple(int(value) for value in raw_indices)
+            if (
+                not indices
+                or indices != tuple(sorted(set(indices)))
+                or previous_audit.get("stage") != stage
+                or previous_audit.get("recovery_key") != recovery_key
+                or previous_audit.get("worker_job_id")
+                not in (None, rows[recovery_key].job_id)
+            ):
+                raise ValueError("Recorded v3 recovery audit binding differs")
+            if previous_audit.get("worker_job_id") is None:
+                previous_audit = {
+                    **previous_audit,
+                    "worker_job_id": rows[recovery_key].job_id,
+                }
+                _atomic_json(audit_path, previous_audit)
+            recovery_wave = _v3_recovery_wave(
+                stage=stage,
+                attempt=latest_attempt,
+                indices=indices,
+                stages=stages,
+                canonical_wave=canonical_wave,
+            )
+            if canonical_wave.attach_controller:
+                controller_key = (
+                    f"controller_recovery_{latest_attempt:03d}_after_"
+                    f"{canonical_wave.key}"
+                )
+                if controller_key not in rows:
+                    controller = attach_wave_controller(
+                        wave=recovery_wave,
+                        receipt_path=receipt_path,
+                        profile_path=profile_path,
+                        controller_script=controller_script,
+                        log_root=log_root,
+                        simnibs_module=SIMNIBS_MODULE,
+                        python_bin=python_bin,
+                        worker_script=worker_script,
+                        controller_receipt_key=controller_key,
+                        command_runner=command_runner,
+                        contract=V3_CONTROLLER_CONTRACT,
+                    )
+                    return {
+                        "status": "recovery_controller_attached",
+                        "stage": stage,
+                        "invalid_indices": list(indices),
+                        "recovery_key": recovery_key,
+                        "jobs": {recovery_key: rows[recovery_key].job_id},
+                        "controller": controller,
+                        "audit_receipt": str(audit_path),
+                    }
+            elif any(job.receipt_key not in rows for job in recovery_wave.jobs):
+                accepted = submit_wave(
+                    wave=recovery_wave,
+                    receipt_path=receipt_path,
+                    profile=profile_path,
+                    worker_script=worker_script,
+                    log_root=log_root,
+                    command_runner=command_runner,
+                    stage_plan=build_v3_fixed_stage_plan(),
+                    sbatch_options=_v3_sbatch_options(
+                        log_root, allow_invalid_recovery=True
+                    ),
+                )
+                _atomic_json(
+                    audit_path,
+                    {
+                        **previous_audit,
+                        "worker_job_id": accepted[recovery_key],
+                    },
+                )
+                return {
+                    "status": "recovery_wave_resumed",
+                    "stage": stage,
+                    "invalid_indices": list(indices),
+                    "recovery_key": recovery_key,
+                    "jobs": accepted,
+                    "controller": None,
+                    "audit_receipt": str(audit_path),
+                }
+    audit = audit_function(profile, stage)
+    raw_indices = audit.get("invalid_indices")
+    if not isinstance(raw_indices, list):
+        raise ValueError("V3 recovery audit lacks invalid_indices")
+    indices = tuple(int(value) for value in raw_indices)
+    if not indices:
+        raise ValueError(
+            f"V3 stage {stage} has no invalid indices; no recovery is permitted"
+        )
+    if indices != tuple(sorted(set(indices))):
+        raise ValueError("V3 recovery indices must be unique and sorted")
     attempt = max(attempts, default=0) + 1
     recovery_key = f"{stage}_recovery_{attempt:03d}"
-    spec = stages[stage]
-    job = WaveJob(
-        receipt_key=recovery_key,
-        worker_stage=stage,
-        array_start=min(indices),
-        array_end=max(indices),
-        concurrency=spec.concurrency,
-        cpus=spec.cpus,
-        memory_gb=spec.memory_gb,
-        walltime=spec.walltime,
-        array_indices=indices,
-    )
-    recovery_jobs = [job]
-    if stage == "native_extraction":
-        final_spec = stages["final_validation"]
-        recovery_jobs.append(
-            WaveJob(
-                receipt_key=f"final_validation_recovery_{attempt:03d}",
-                worker_stage="final_validation",
-                array_start=0,
-                array_end=0,
-                concurrency=final_spec.concurrency,
-                cpus=final_spec.cpus,
-                memory_gb=final_spec.memory_gb,
-                walltime=final_spec.walltime,
-                depends_on=(recovery_key,),
-            )
-        )
-    recovery_wave = WaveSpec(
-        key=canonical_wave.key,
-        validation_keys=canonical_wave.validation_keys,
-        jobs=tuple(recovery_jobs),
-        attach_controller=canonical_wave.attach_controller,
+    recovery_wave = _v3_recovery_wave(
+        stage=stage,
+        attempt=attempt,
+        indices=indices,
+        stages=stages,
+        canonical_wave=canonical_wave,
     )
     log_root.mkdir(parents=True, exist_ok=True)
+    audit_path = receipt_path.with_name(f"{recovery_key}.audit.json")
+    _atomic_json(
+        audit_path,
+        {
+            **audit,
+            "recovery_key": recovery_key,
+            "worker_job_id": None,
+        },
+    )
     accepted = submit_wave(
         wave=recovery_wave,
         receipt_path=receipt_path,
@@ -1421,9 +1579,10 @@ def recover_v3_stage(
         log_root=log_root,
         command_runner=command_runner,
         stage_plan=build_v3_fixed_stage_plan(),
-        sbatch_options=_v3_sbatch_options(log_root),
+        sbatch_options=_v3_sbatch_options(
+            log_root, allow_invalid_recovery=True
+        ),
     )
-    audit_path = receipt_path.with_name(f"{recovery_key}.audit.json")
     _atomic_json(
         audit_path,
         {

@@ -1,8 +1,8 @@
 # SimNIBS 3.2.6 Exact Fixed-Geometry Reuse Map
 
-**Date:** 7 December 2026  
-**Status:** implementation boundary approved; no HPC submission authorised  
-**Branch:** `fix/simnibs326-fixed-geometry-v2`  
+**Date:** 7 December 2026
+**Status:** locally implemented and verified; no HPC submission authorised
+**Branch:** `fix/simnibs326-fixed-geometry-v2`
 **Base commit:** `f4437e5a5dc2bf1d7f10f52089c9d35506fe163c`
 
 ## Scientific source boundary

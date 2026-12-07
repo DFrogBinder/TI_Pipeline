@@ -431,6 +431,21 @@ def test_cache_preparation_refuses_incomplete_existing_cell(tmp_path: Path) -> N
         prepare_v3_fixed_caches(
             [selection], cache_root=tmp_path / "cache", adapter=_CacheAdapter()
         )
+    recovered = prepare_v3_fixed_caches(
+        [selection],
+        cache_root=tmp_path / "cache",
+        adapter=_CacheAdapter(),
+        allow_invalid_cache_recovery=True,
+    )
+    assert len(recovered) == 1
+    assert recovered[0]["status"] == "ready"
+    archives = list(
+        (tmp_path / "cache" / "_superseded" / CANONICAL_SUBJECTS[0] / TARGETS[0]).glob(
+            "attempt_*"
+        )
+    )
+    assert len(archives) == 1
+    assert (archives[0] / "partial.msh").is_file()
 
 
 def _profile_payload(tmp_path: Path) -> dict[str, object]:
@@ -504,6 +519,35 @@ def test_v3_profile_rejects_wrong_version_or_cohort(tmp_path: Path) -> None:
     payload = _profile_payload(tmp_path)
     payload["subjects"] = list(CANONICAL_SUBJECTS[:-1])
     with pytest.raises(ValueError, match="canonical cohort"):
+        V3FixedProfile.from_mapping(payload)
+
+
+def test_v3_profile_rejects_blank_or_relative_production_roots(
+    tmp_path: Path,
+) -> None:
+    payload = _profile_payload(tmp_path)
+    payload["cache_root"] = ""
+    with pytest.raises(ValueError, match="non-blank absolute"):
+        V3FixedProfile.from_mapping(payload)
+    payload = _profile_payload(tmp_path)
+    payload["cache_root"] = "relative-cache"
+    with pytest.raises(ValueError, match="non-blank absolute"):
+        V3FixedProfile.from_mapping(payload)
+
+
+@pytest.mark.parametrize(
+    ("field", "source_root"),
+    (
+        ("cache_root", "selection"),
+        ("output_root", "atlases"),
+    ),
+)
+def test_v3_profile_rejects_production_roots_overlapping_read_only_inputs(
+    tmp_path: Path, field: str, source_root: str
+) -> None:
+    payload = _profile_payload(tmp_path)
+    payload[field] = str(tmp_path / source_root)
+    with pytest.raises(ValueError, match="overlaps a read-only input"):
         V3FixedProfile.from_mapping(payload)
 
 
@@ -921,6 +965,7 @@ def test_v3_wave_release_uses_only_v3_environment_and_exact_runtime(
     assert "V3_FIXED_STAGE=cache_preparation" in worker_export
     assert "V2_STAGE=" not in worker_export
     assert "SIMNIBS_MODULE=SimNIBS/3.2.6-foss-2023a" in worker_export
+    assert "V3_FIXED_ALLOW_INVALID_RECOVERY=" not in worker_export
     assert "V3_FIXED_COMPLETED_WAVE=cache_preparation" in controller_export
     assert "EXPECTED_SIMNIBS_VERSION=3.2.6" in controller_export
     assert V3_CONTROLLER_CONTRACT.expected_version == "3.2.6"
@@ -963,6 +1008,10 @@ def test_v3_recovery_submits_only_audited_invalid_indices_and_new_receipts(
     )
     assert result["invalid_indices"] == [4, 5, 6, 799]
     assert "--array=4-6,799%50" in commands[0]
+    recovery_export = next(
+        value for value in commands[0] if value.startswith("--export=")
+    )
+    assert "V3_FIXED_ALLOW_INVALID_RECOVERY=1" in recovery_export
     assert "--dependency=afterok:301" in commands[1]
     rows = receipt.read_text(encoding="utf-8")
     assert "fixed_simulation_recovery_001\t301\t" in rows
@@ -971,6 +1020,124 @@ def test_v3_recovery_submits_only_audited_invalid_indices_and_new_receipts(
         in rows
     )
     assert "fixed_simulation\t200\t" in rows
+
+
+def test_v3_recovery_attaches_missing_controller_without_duplicate_worker(
+    tmp_path: Path,
+) -> None:
+    receipt = tmp_path / "submitted_job_ids.tsv"
+    receipt.write_text(
+        "stage\tjob_id\tdependency\n"
+        "cache_preparation\t100\t\n"
+        "controller_after_cache_preparation\t101\tafterok:100\n"
+        "fixed_simulation\t200\t\n"
+        "controller_after_fixed_simulation\t201\tafterok:200\n"
+        "fixed_simulation_recovery_001\t301\t\n",
+        encoding="utf-8",
+    )
+    audit = {
+        "schema_version": 1,
+        "status": "incomplete",
+        "stage": "fixed_simulation",
+        "task_count": 800,
+        "invalid_indices": [4, 5, 6, 799],
+        "reasons": {"4": "missing manifest"},
+        "recovery_key": "fixed_simulation_recovery_001",
+        "worker_job_id": "301",
+    }
+    (tmp_path / "fixed_simulation_recovery_001.audit.json").write_text(
+        json.dumps(audit), encoding="utf-8"
+    )
+    commands: list[list[str]] = []
+
+    def run(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        commands.append(command)
+        return subprocess.CompletedProcess(command, 0, stdout="302\n")
+
+    result = recover_v3_stage(
+        profile=SimpleNamespace(),
+        stage="fixed_simulation",
+        failed_controller_job_id="201",
+        receipt_path=receipt,
+        profile_path=tmp_path / "profile.json",
+        worker_script=tmp_path / "worker.slurm",
+        controller_script=tmp_path / "controller.slurm",
+        log_root=tmp_path / "logs",
+        python_bin="python",
+        audit_function=lambda _profile, _stage: {
+            "stage": "fixed_simulation",
+            "invalid_indices": [4, 5, 6, 799],
+            "reasons": {"4": "missing manifest"},
+        },
+        command_runner=run,
+    )
+    assert result["status"] == "recovery_controller_attached"
+    assert result["recovery_key"] == "fixed_simulation_recovery_001"
+    assert len(commands) == 1
+    assert "--dependency=afterok:301" in commands[0]
+    rows = receipt.read_text(encoding="utf-8")
+    assert "fixed_simulation_recovery_002" not in rows
+    assert (
+        "controller_recovery_001_after_fixed_simulation\t302\tafterok:301"
+        in rows
+    )
+
+
+def test_v3_recovery_resumes_missing_validation_job_without_duplicate_array(
+    tmp_path: Path,
+) -> None:
+    receipt = tmp_path / "submitted_job_ids.tsv"
+    receipt.write_text(
+        "stage\tjob_id\tdependency\n"
+        "fixed_simulation\t200\t\n"
+        "native_extraction\t210\t\n"
+        "final_validation\t211\tafterok:210\n"
+        "native_extraction_recovery_001\t301\t\n",
+        encoding="utf-8",
+    )
+    audit = {
+        "schema_version": 1,
+        "status": "incomplete",
+        "stage": "native_extraction",
+        "task_count": 800,
+        "invalid_indices": [4, 5, 6, 799],
+        "reasons": {"4": "missing extraction"},
+        "recovery_key": "native_extraction_recovery_001",
+        "worker_job_id": None,
+    }
+    (tmp_path / "native_extraction_recovery_001.audit.json").write_text(
+        json.dumps(audit), encoding="utf-8"
+    )
+    commands: list[list[str]] = []
+
+    def run(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        commands.append(command)
+        return subprocess.CompletedProcess(command, 0, stdout="302\n")
+
+    result = recover_v3_stage(
+        profile=SimpleNamespace(),
+        stage="native_extraction",
+        failed_controller_job_id=None,
+        receipt_path=receipt,
+        profile_path=tmp_path / "profile.json",
+        worker_script=tmp_path / "worker.slurm",
+        controller_script=tmp_path / "controller.slurm",
+        log_root=tmp_path / "logs",
+        python_bin="python",
+        audit_function=lambda _profile, _stage: {
+            "stage": "native_extraction",
+            "invalid_indices": [4, 5, 6, 799],
+            "reasons": {"4": "missing extraction"},
+        },
+        command_runner=run,
+    )
+    assert result["status"] == "recovery_wave_resumed"
+    assert result["recovery_key"] == "native_extraction_recovery_001"
+    assert len(commands) == 1
+    assert "--dependency=afterok:301" in commands[0]
+    rows = receipt.read_text(encoding="utf-8")
+    assert "native_extraction_recovery_002" not in rows
+    assert "final_validation_recovery_001\t302\tafterok:301" in rows
 
 
 def test_v3_cli_exposes_guarded_production_actions() -> None:
@@ -1020,6 +1187,7 @@ def test_v3_slurm_scripts_preserve_exact_runtime_and_bounded_retry() -> None:
     assert "submit-full-800-fixed" in submit
     assert "activate_compat.sh" in submit
     assert "V3_FIXED_STAGE" in worker
+    assert "V3_FIXED_ALLOW_INVALID_RECOVERY" in worker
     assert "SLURM_RESTART_COUNT" in worker
     assert "scontrol requeue" in worker
     assert "activate_compat.sh" in worker
@@ -1116,6 +1284,12 @@ def _write_v3_preflight_fixture(tmp_path: Path) -> tuple[Path, Path, dict[str, o
                 "simnibs_module": "SimNIBS/3.2.6-foss-2023a",
                 "simnibs_version": "3.2.6",
                 "existing_mesh_solver": {"status": "ready"},
+                "source_mesh_metadata_probe": {
+                    "pair": 1,
+                    "conductivity_tags": 3,
+                    "electrode_surface_tags": [2101, 2102],
+                    "electrode_placement_invoked": False,
+                },
                 "native_float64_round_trip": True,
                 "maximum_envelope_fixture": True,
                 "production_solve_invoked": False,
@@ -1221,6 +1395,12 @@ def test_v3_runtime_probe_checks_apis_and_round_trip_without_fem(
         fem=Fem,
         mesh_io=MeshIO,
         geometry_sha256=lambda _path: "a" * 64,
+        solver_metadata=lambda _source, **_kwargs: {
+            "pair": 1,
+            "conductivity_by_tag": {"1": 0.126, "2": 0.276, "501": 1.4},
+            "electrode_surface_tags": [2101, 2102],
+            "electrode_placement_invoked": False,
+        },
     )
     evidence = tmp_path / "runtime_probe.json"
     result = probe_v3_fixed_runtime(

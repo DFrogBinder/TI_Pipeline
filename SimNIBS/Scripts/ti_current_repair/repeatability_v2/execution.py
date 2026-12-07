@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 from typing import Mapping, Protocol
 
 
@@ -635,6 +636,7 @@ def run_fixed_task(
     expected_version: str = "4.6.0",
     expected_segmentation_policy: str | None = None,
     expected_segmentation_source_version: str | None = None,
+    allow_invalid_manifest_recovery: bool = False,
 ) -> dict[str, object]:
     if task.condition != "fixed_mesh":
         raise ValueError("run_fixed_task requires condition='fixed_mesh'")
@@ -660,7 +662,14 @@ def run_fixed_task(
         raise ValueError("Fixed cache does not match the simulation task")
     root = _task_root(output_root, task)
     manifest_path = root / "task_manifest.json"
-    existing = _validate_existing_manifest(manifest_path)
+    if manifest_path.is_symlink():
+        raise RuntimeError(f"Fixed manifest cannot be a symbolic link: {manifest_path}")
+    try:
+        existing = _validate_existing_manifest(manifest_path)
+    except (OSError, ValueError, TypeError):
+        if not allow_invalid_manifest_recovery:
+            raise
+        existing = None
     if existing is not None:
         expected_identity = {
             "simnibs_version": adapter.version,
@@ -684,7 +693,18 @@ def run_fixed_task(
                 f"Existing fixed manifest provenance differs: {manifest_path}"
             )
         return {**existing, "resumed_valid_output": True}
-    attempt, attempt_root = _new_attempt_root(root)
+    replace_invalid_manifest = manifest_path.is_file() and existing is None
+    attempt, attempt_root = _new_attempt_root(
+        root,
+        allow_existing_manifest=(
+            allow_invalid_manifest_recovery and replace_invalid_manifest
+        ),
+    )
+    if replace_invalid_manifest:
+        shutil.copy2(
+            manifest_path,
+            attempt_root / "superseded_task_manifest.json",
+        )
     events: list[dict[str, object]] = []
     component_paths: dict[str, Path] = {}
     observed_geometry: dict[str, str] = {}

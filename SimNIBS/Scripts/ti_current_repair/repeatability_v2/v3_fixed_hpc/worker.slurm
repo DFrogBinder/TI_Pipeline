@@ -30,10 +30,18 @@ if ! python -c 'import simnibs, sys; sys.exit(0 if str(simnibs.__version__) == "
 fi
 
 cd "${V3_FIXED_PIPELINE_DIR}"
+recovery_args=()
+if [[ "${V3_FIXED_ALLOW_INVALID_RECOVERY:-0}" == "1" ]]; then
+  recovery_args+=(--allow-invalid-recovery)
+elif [[ "${V3_FIXED_ALLOW_INVALID_RECOVERY:-0}" != "0" ]]; then
+  echo "V3_FIXED_ALLOW_INVALID_RECOVERY must be 0 or 1" >&2
+  exit 2
+fi
 python -m ti_current_repair.repeatability_v2 v3-fixed run-stage \
   --profile "${V3_FIXED_PROFILE}" \
   --stage "${V3_FIXED_STAGE}" \
-  --task-index "${SLURM_ARRAY_TASK_ID}"
+  --task-index "${SLURM_ARRAY_TASK_ID}" \
+  "${recovery_args[@]}"
 rc=$?
 
 if [[ ${rc} -ne 0 && ${SLURM_RESTART_COUNT:-0} -lt 1 ]]; then

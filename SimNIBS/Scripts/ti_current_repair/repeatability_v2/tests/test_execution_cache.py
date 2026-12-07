@@ -505,6 +505,62 @@ def test_fixed_retry_preserves_failed_attempt_and_promotes_only_success(
     )
 
 
+def test_fixed_invalid_manifest_recovery_is_explicit_and_preserves_prior_record(
+    tmp_path: Path,
+) -> None:
+    adapter = FakeAdapter()
+    pair1 = _write(tmp_path / "remesh" / "pair1.msh", "field:geometry-pair1")
+    pair2 = _write(tmp_path / "remesh" / "pair2.msh", "field:geometry-pair2")
+    cache = prepare_pair_caches(
+        remesh_manifest={
+            "segmentation_policy": "reuse_approved_corrected_maps",
+            "segmentation_source_version": "4.0.1",
+            "subject": "sub-CC110174",
+            "target": "right_m1",
+            "repeat": 3,
+            "component_geometry_paths": {"1": str(pair1), "2": str(pair2)},
+            "currents_a": {"1": [0.001, -0.001], "2": [0.001, -0.001]},
+            "conductivity_by_tag": {"2": 0.275, "100": 1.4},
+            "electrode_surface_tags": {"1": [1005, 1006], "2": [1007, 1008]},
+            "solver_options": "-ksp_type cg",
+        },
+        cache_root=tmp_path / "cache",
+        adapter=adapter,
+    )
+    task = SimulationTask("sub-CC110174", "right_m1", "fixed_mesh", 1)
+    common = {
+        "task": task,
+        "cache_manifest": Path(cache["manifest_path"]),
+        "output_root": tmp_path / "fixed-output",
+        "adapter": adapter,
+        "expected_segmentation_policy": "reuse_approved_corrected_maps",
+        "expected_segmentation_source_version": "4.0.1",
+    }
+    first = run_fixed_task(**common)
+    Path(first["component_field_paths"]["1"]).write_text(
+        "corrupt", encoding="utf-8"
+    )
+    with pytest.raises(RuntimeError, match="unexpected incomplete task output"):
+        run_fixed_task(**common)
+
+    recovered = run_fixed_task(
+        **common,
+        allow_invalid_manifest_recovery=True,
+    )
+    task_root = (
+        common["output_root"]
+        / task.subject
+        / task.target
+        / task.condition
+        / task.repeat_tag
+    )
+    assert recovered["attempt"] == 2
+    assert (
+        task_root / "attempts/attempt_002/superseded_task_manifest.json"
+    ).is_file()
+    assert (task_root / "attempts/attempt_001").is_dir()
+
+
 def test_simnibs46_adapter_calls_existing_mesh_fem_tdcs_contract(
     tmp_path: Path,
 ) -> None:

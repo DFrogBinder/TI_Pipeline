@@ -102,8 +102,15 @@ controller. Artifact recovery additionally requires
 the latest recorded failed controller job ID. Recovery hashes and validates
 the relevant artifacts, writes a separate audit receipt and submits a sparse
 array containing only the exact invalid task indices. Original job rows,
-attempt directories and append-mode logs remain preserved. A blanket second
-800-task submission under another receipt is not supported.
+attempt directories and append-mode logs remain preserved. Invalid stable
+fixed manifests are copied into the new attempt before replacement, while an
+invalid cache cell is moved under the cache root's `_superseded` tree before
+being rebuilt. The recovery-only worker flag enabling those replacements is
+absent from normal production waves. If a recovery worker was accepted but
+its continuation controller or dependent final validator was not, `resume`
+attaches only that missing job from the recorded recovery audit instead of
+submitting another sparse array. A blanket second 800-task submission under
+another receipt is not supported.
 
 ## Scientific contract
 

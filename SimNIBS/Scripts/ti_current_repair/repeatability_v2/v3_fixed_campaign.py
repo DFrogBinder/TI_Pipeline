@@ -344,6 +344,7 @@ def prepare_v3_fixed_caches(
     *,
     cache_root: Path,
     adapter: object,
+    allow_invalid_cache_recovery: bool = False,
 ) -> tuple[dict[str, object], ...]:
     """Create field-free pair caches from already validated source selections."""
 
@@ -407,6 +408,7 @@ def prepare_v3_fixed_caches(
                 segmentation_policy=SEGMENTATION_POLICY,
                 segmentation_source_version=SEGMENTATION_SOURCE_VERSION,
                 source_backend=SOURCE_BACKEND,
+                allow_invalid_cache_recovery=allow_invalid_cache_recovery,
             )
         )
     return tuple(caches)

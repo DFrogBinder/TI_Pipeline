@@ -125,6 +125,7 @@ def run_v3_fixed_replacement_task(
     cache_root: Path,
     output_root: Path,
     adapter: object | None = None,
+    allow_invalid_manifest_recovery: bool = False,
 ) -> dict[str, object]:
     """Execute one of the conditional 800 v3 fixed tasks without placement."""
 
@@ -138,6 +139,7 @@ def run_v3_fixed_replacement_task(
         expected_version="3.2.6",
         expected_segmentation_policy="harmonized_corrected_labels",
         expected_segmentation_source_version="4.0.1_corrected",
+        allow_invalid_manifest_recovery=allow_invalid_manifest_recovery,
     )
 
 

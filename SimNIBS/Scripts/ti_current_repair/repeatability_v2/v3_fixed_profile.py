@@ -28,13 +28,24 @@ def _sha256(value: object, label: str) -> str:
 def _operational_root(
     value: object, label: str, *, require_new: bool
 ) -> Path:
-    path = Path(str(value)).expanduser()
+    raw = str(value).strip()
+    path = Path(raw).expanduser()
+    if not raw or not path.is_absolute():
+        raise ValueError(f"{label} must be a non-blank absolute path")
     if path.is_symlink():
         raise ValueError(f"{label} cannot be a symbolic link: {path}")
     if require_new and path.exists():
         raise ValueError(f"{label} must be new and isolated: {path}")
     if not require_new and path.exists() and not path.is_dir():
         raise ValueError(f"{label} must be a directory when it exists: {path}")
+    return path.resolve(strict=False)
+
+
+def _read_only_path(value: object, label: str) -> Path:
+    raw = str(value).strip()
+    path = Path(raw).expanduser()
+    if not raw or not path.is_absolute():
+        raise ValueError(f"{label} must be a non-blank absolute path")
     return path.resolve(strict=False)
 
 
@@ -106,12 +117,27 @@ class V3FixedProfile:
             or set(raw_atlas_hashes) != set(CANONICAL_SUBJECTS)
         ):
             raise ValueError("atlas_paths and atlas_sha256 must cover the canonical cohort")
-        dataset_root = Path(str(payload.get("dataset_root", ""))).expanduser().resolve(
-            strict=False
+        dataset_root = _read_only_path(
+            payload.get("dataset_root", ""), "dataset_root"
         )
-        selection_receipt = Path(
-            str(payload.get("selection_receipt", ""))
-        ).expanduser().resolve(strict=False)
+        selection_receipt = _read_only_path(
+            payload.get("selection_receipt", ""), "selection_receipt"
+        )
+        selection_tables = {
+            target: _read_only_path(
+                raw_tables[target], f"selection_tables[{target}]"
+            )
+            for target in TARGETS
+        }
+        geometry_audit_table = _read_only_path(
+            raw_geometry_audit, "geometry_audit_table"
+        )
+        atlas_paths = {
+            subject: _read_only_path(
+                raw_atlases[subject], f"atlas_paths[{subject}]"
+            )
+            for subject in CANONICAL_SUBJECTS
+        }
         roots = {
             label: _operational_root(
                 payload.get(label, ""), label, require_new=require_new_roots
@@ -125,8 +151,15 @@ class V3FixedProfile:
                     raise ValueError(
                         f"{left_name} and {right_name} must be new and isolated"
                     )
-            if _overlap(left, dataset_root):
-                raise ValueError(f"{left_name} overlaps the read-only dataset root")
+            read_only_inputs = (
+                dataset_root,
+                selection_receipt,
+                *selection_tables.values(),
+                geometry_audit_table,
+                *atlas_paths.values(),
+            )
+            if any(_overlap(left, source) for source in read_only_inputs):
+                raise ValueError(f"{left_name} overlaps a read-only input")
         return cls(
             schema_version=1,
             workflow=WORKFLOW,
@@ -146,19 +179,9 @@ class V3FixedProfile:
                 payload.get("selection_receipt_sha256"),
                 "selection_receipt_sha256",
             ),
-            selection_tables={
-                target: Path(str(raw_tables[target])).expanduser().resolve(strict=False)
-                for target in TARGETS
-            },
-            geometry_audit_table=Path(
-                raw_geometry_audit
-            ).expanduser().resolve(strict=False),
-            atlas_paths={
-                subject: Path(str(raw_atlases[subject])).expanduser().resolve(
-                    strict=False
-                )
-                for subject in CANONICAL_SUBJECTS
-            },
+            selection_tables=selection_tables,
+            geometry_audit_table=geometry_audit_table,
+            atlas_paths=atlas_paths,
             atlas_sha256={
                 subject: _sha256(
                     raw_atlas_hashes[subject], f"atlas_sha256[{subject}]"

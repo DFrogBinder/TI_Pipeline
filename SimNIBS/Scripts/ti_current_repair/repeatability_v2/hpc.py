@@ -90,15 +90,19 @@ def build_sbatch_command(
         )
     if not profile.is_absolute():
         profile = profile.resolve()
+    local_array_end = array_end - array_start
+    exports = f"--export=ALL,V2_STAGE={stage.name},V2_PROFILE={profile}"
+    if array_start:
+        exports += f",V2_TASK_OFFSET={array_start}"
     command = [
         "sbatch",
         "--parsable",
-        f"--array={array_start}-{array_end}%{stage.concurrency}",
+        f"--array=0-{local_array_end}%{stage.concurrency}",
         f"--cpus-per-task={stage.cpus}",
         f"--mem={stage.memory_gb}G",
         f"--time={stage.walltime}",
         f"--job-name=repv2-{stage.name}",
-        ("--export=ALL," f"V2_STAGE={stage.name},V2_PROFILE={profile}"),
+        exports,
     ]
     if log_root is not None:
         root = log_root.resolve()

@@ -136,6 +136,84 @@ def test_sbatch_command_encodes_array_resources_and_afterok_dependencies(
     )
 
 
+def test_ranged_sbatch_command_uses_local_array_with_global_task_offset(
+    tmp_path: Path,
+) -> None:
+    qc_stage = next(
+        stage
+        for stage in build_production_stage_plan()
+        if stage.name == "derived_nifti_qc"
+    )
+
+    command = build_sbatch_command(
+        stage=qc_stage,
+        worker_script=tmp_path / "worker.slurm",
+        dependency_job_ids=("123",),
+        profile=tmp_path / "profile.json",
+        array_start=800,
+        array_end=1599,
+        log_root=tmp_path / "logs",
+    )
+
+    assert "--array=0-799%50" in command
+    assert "--array=800-1599%50" not in command
+    assert any(
+        value
+        == (
+            "--export=ALL,V2_STAGE=derived_nifti_qc,"
+            f"V2_PROFILE={tmp_path / 'profile.json'},V2_TASK_OFFSET=800"
+        )
+        for value in command
+    )
+
+
+def test_worker_adds_valid_task_offset_to_local_slurm_index(tmp_path: Path) -> None:
+    bin_dir, env = _fake_worker_runtime(tmp_path, requeue_exit=0)
+    capture = tmp_path / "python-arguments.txt"
+    python = bin_dir / "python"
+    python.write_text(
+        "#!/bin/sh\n"
+        "if [ \"${1:-}\" = \"-c\" ]; then exit 0; fi\n"
+        f"printf '%s\\n' \"$@\" > '{capture}'\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    python.chmod(0o755)
+    env["V2_STAGE"] = "derived_nifti_qc"
+    env["V2_TASK_OFFSET"] = "800"
+    env["SLURM_ARRAY_TASK_ID"] = "17"
+    worker = Path(__file__).resolve().parents[1] / "hpc" / "worker.slurm"
+
+    result = subprocess.run(
+        ["bash", str(worker)],
+        env=env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    arguments = capture.read_text(encoding="utf-8").splitlines()
+    assert arguments[arguments.index("--task-index") + 1] == "817"
+
+
+def test_worker_rejects_non_numeric_task_offset(tmp_path: Path) -> None:
+    _, env = _fake_worker_runtime(tmp_path, requeue_exit=0)
+    env["V2_TASK_OFFSET"] = "not-an-integer"
+    worker = Path(__file__).resolve().parents[1] / "hpc" / "worker.slurm"
+
+    result = subprocess.run(
+        ["bash", str(worker)],
+        env=env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+    assert result.returncode == 2
+    assert "V2_TASK_OFFSET must be a non-negative integer" in result.stderr
+
+
 def test_hpc_shell_scripts_parse_and_do_not_name_simnibs401() -> None:
     package = Path(__file__).resolve().parents[1]
     submit = package / "hpc" / "submit.sh"

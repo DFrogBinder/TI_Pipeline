@@ -87,7 +87,9 @@ def test_qc_waves_cover_original_worker_indices_exactly_once() -> None:
     assert covered == list(range(1600))
 
 
-def test_ranged_sbatch_command_keeps_global_qc_indices(tmp_path: Path) -> None:
+def test_ranged_sbatch_command_maps_global_qc_indices_through_offset(
+    tmp_path: Path,
+) -> None:
     qc_stage = next(
         stage
         for stage in build_production_stage_plan()
@@ -104,12 +106,13 @@ def test_ranged_sbatch_command_keeps_global_qc_indices(tmp_path: Path) -> None:
         log_root=tmp_path / "logs",
     )
 
-    assert "--array=800-1599%50" in command
+    assert "--array=0-799%50" in command
+    assert "--array=800-1599%50" not in command
     assert "--dependency=afterok:123" in command
     assert f"--output={tmp_path / 'logs'}/%x-%A_%a.out" in command
     assert f"--error={tmp_path / 'logs'}/%x-%A_%a.err" in command
     assert any(
-        value.startswith("--export=ALL,V2_STAGE=derived_nifti_qc")
+        value.endswith("V2_TASK_OFFSET=800")
         for value in command
     )
 
@@ -664,7 +667,14 @@ def test_full_controller_chain_dry_run_releases_every_stage_once(
         if value.startswith("--array=")
     ]
     assert "--array=0-799%50" in worker_arrays
-    assert "--array=800-1599%50" in worker_arrays
+    assert "--array=800-1599%50" not in worker_arrays
+    assert worker_arrays.count("--array=0-799%50") == 4
+    assert any(
+        value.endswith("V2_TASK_OFFSET=800")
+        for command in commands
+        for value in command
+        if value.startswith("--export=")
+    )
     assert "final_validation" in rows
 
 

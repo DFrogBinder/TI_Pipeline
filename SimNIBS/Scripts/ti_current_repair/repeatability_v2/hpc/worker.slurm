@@ -12,6 +12,13 @@ set -uo pipefail
 : "${EXPECTED_SIMNIBS_VERSION:?EXPECTED_SIMNIBS_VERSION is required}"
 : "${SLURM_ARRAY_JOB_ID:?SLURM_ARRAY_JOB_ID is required}"
 : "${SLURM_ARRAY_TASK_ID:?SLURM_ARRAY_TASK_ID is required}"
+V2_TASK_OFFSET=${V2_TASK_OFFSET:-0}
+
+if ! [[ "${V2_TASK_OFFSET}" =~ ^[0-9]+$ ]]; then
+  echo "V2_TASK_OFFSET must be a non-negative integer, received ${V2_TASK_OFFSET}" >&2
+  exit 2
+fi
+V2_TASK_INDEX=$((V2_TASK_OFFSET + SLURM_ARRAY_TASK_ID))
 
 if [[ "${EXPECTED_SIMNIBS_VERSION}" != "4.6.0" ]]; then
   echo "Expected SimNIBS 4.6.0, received ${EXPECTED_SIMNIBS_VERSION}" >&2
@@ -43,7 +50,7 @@ fi
 python -m ti_current_repair.repeatability_v2 run-stage \
   --profile "${V2_PROFILE}" \
   --stage "${V2_STAGE}" \
-  --task-index "${SLURM_ARRAY_TASK_ID}"
+  --task-index "${V2_TASK_INDEX}"
 rc=$?
 
 if [[ ${rc} -ne 0 && ${SLURM_RESTART_COUNT:-0} -lt 1 ]]; then

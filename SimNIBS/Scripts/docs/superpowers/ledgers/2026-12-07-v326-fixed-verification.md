@@ -117,7 +117,7 @@ action. Do not run it until the reviewed implementation commit is deployed.
 
 ```bash
 rep_repo=/users/cop23bi/Repos/TI_Pipeline/SimNIBS/Scripts
-rep_expected_commit=895e4b64562ce278031ee9a8426e0cbef95e3bd5
+rep_implementation_commit=895e4b64562ce278031ee9a8426e0cbef95e3bd5
 rep_dataset=/mnt/parscratch/users/cop23bi/final_132_repeatability_combined_dataset_v1
 rep_historical=/mnt/parscratch/users/cop23bi/final_132_repeatability_historical_component_analysis_v1
 rep_selection="$rep_historical/collected/simnibs326/collection_receipt.json"
@@ -133,8 +133,10 @@ rep_preflight_ready=0
 
 cd "$rep_repo"
 rep_observed_commit=$(git rev-parse HEAD)
-if [ "$rep_observed_commit" != "$rep_expected_commit" ]; then
-    printf 'REFUSAL: expected commit %s, observed %s\n' "$rep_expected_commit" "$rep_observed_commit"
+if ! git merge-base --is-ancestor "$rep_implementation_commit" "$rep_observed_commit"; then
+    printf 'REFUSAL: implementation commit %s is not an ancestor of %s\n' "$rep_implementation_commit" "$rep_observed_commit"
+elif ! git diff --quiet "$rep_implementation_commit".."$rep_observed_commit" -- ti_current_repair/repeatability_v2 simnibs_326_repeatability; then
+    printf 'REFUSAL: runtime code differs after reviewed implementation %s\n' "$rep_implementation_commit"
 elif [ ! -f "$rep_dataset/_consolidation/complete.json" ] || [ -L "$rep_dataset/_consolidation/complete.json" ]; then
     printf 'REFUSAL: consolidated dataset receipt missing or unsafe\n'
 elif [ ! -f "$rep_selection" ] || [ -L "$rep_selection" ]; then
@@ -155,6 +157,7 @@ else
         else
             rep_required_bytes=$(( (rep_source_bytes * 5 + 3) / 4 ))
             sha256sum "$rep_dataset/_consolidation/complete.json" "$rep_selection"
+            printf 'ACCEPTED_RUNTIME_CODE_HEAD=%s IMPLEMENTATION_ANCESTOR=%s\n' "$rep_observed_commit" "$rep_implementation_commit"
             printf 'SOURCE_MESHES=%s SOURCE_BYTES=%s REQUIRED_BYTES_WITH_25_PERCENT_MARGIN=%s\n' "$rep_source_count" "$rep_source_bytes" "$rep_required_bytes"
             rep_preflight_ready=1
         fi

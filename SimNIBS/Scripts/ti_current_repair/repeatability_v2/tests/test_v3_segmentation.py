@@ -15,6 +15,7 @@ from ti_current_repair.repeatability_v2.v3_audit import (
     build_v3_replacement_plan,
     probe_existing_mesh_solver,
     run_v3_fixed_replacement_task,
+    v3_fixed_task_identity,
 )
 
 
@@ -136,6 +137,38 @@ def test_v3_replacement_task_uses_real_v3_adapter_contract_and_isolated_root(
     assert result["simnibs_version"] == "3.2.6"
     assert result["subject"] == subject
     assert result["target"] == target
+
+
+@pytest.mark.parametrize(
+    ("task_index", "subject", "target", "repeat"),
+    (
+        (0, "sub-CC110174", "left_hippocampus", 1),
+        (39, "sub-CC110174", "left_hippocampus", 40),
+        (40, "sub-CC121144", "left_hippocampus", 1),
+        (399, "sub-CC720941", "left_hippocampus", 40),
+        (400, "sub-CC110174", "right_m1", 1),
+        (799, "sub-CC720941", "right_m1", 40),
+    ),
+)
+def test_v3_fixed_task_identity_covers_exact_800_task_scope(
+    task_index: int,
+    subject: str,
+    target: str,
+    repeat: int,
+) -> None:
+    task = v3_fixed_task_identity(task_index)
+    assert (task.subject, task.target, task.condition, task.repeat) == (
+        subject,
+        target,
+        "fixed_mesh",
+        repeat,
+    )
+
+
+@pytest.mark.parametrize("task_index", (-1, 800))
+def test_v3_fixed_task_identity_rejects_out_of_scope_indices(task_index: int) -> None:
+    with pytest.raises(IndexError, match="0..799"):
+        v3_fixed_task_identity(task_index)
 
 
 def _write(path: Path, value: str) -> Path:

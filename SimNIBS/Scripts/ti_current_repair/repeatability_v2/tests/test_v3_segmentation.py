@@ -110,6 +110,8 @@ def test_v3_replacement_task_uses_real_v3_adapter_contract_and_isolated_root(
 
     manifest = {
         "status": "ready",
+        "segmentation_policy": "harmonized_corrected_labels",
+        "segmentation_source_version": "4.0.1_corrected",
         "subject": subject,
         "target": target,
         "source_repeat": 7,
@@ -137,6 +139,13 @@ def test_v3_replacement_task_uses_real_v3_adapter_contract_and_isolated_root(
     assert result["simnibs_version"] == "3.2.6"
     assert result["subject"] == subject
     assert result["target"] == target
+    assert result["electrode_placement_invoked"] is False
+    component_events = [
+        event
+        for event in result["events"]
+        if event["operation"] == "existing_mesh_component_solved"
+    ]
+    assert [event["pair"] for event in component_events] == [1, 2]
 
 
 @pytest.mark.parametrize(

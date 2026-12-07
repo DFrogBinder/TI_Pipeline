@@ -53,6 +53,9 @@ def prepare_pair_caches(
     remesh_manifest: Mapping[str, object],
     cache_root: Path,
     adapter: object,
+    segmentation_policy: str = SEGMENTATION_POLICY,
+    segmentation_source_version: str = SEGMENTATION_SOURCE_VERSION,
+    source_backend: str | None = None,
 ) -> dict[str, object]:
     """Remove result fields while retaining exact pair geometry and provenance."""
 
@@ -60,11 +63,13 @@ def prepare_pair_caches(
     target = str(remesh_manifest["target"])
     source_repeat = int(remesh_manifest["repeat"])
     if (
-        remesh_manifest.get("segmentation_policy") != SEGMENTATION_POLICY
+        remesh_manifest.get("segmentation_policy") != segmentation_policy
         or remesh_manifest.get("segmentation_source_version")
-        != SEGMENTATION_SOURCE_VERSION
+        != segmentation_source_version
     ):
         raise ValueError("Remesh manifest lacks the approved segmentation provenance")
+    if source_backend is not None and remesh_manifest.get("source_backend") != source_backend:
+        raise ValueError("Remesh manifest lacks the approved source backend")
     root = cache_root / subject / target
     if root.exists() and any(root.iterdir()):
         manifest_path = root / "cache_manifest.json"
@@ -75,9 +80,13 @@ def prepare_pair_caches(
             valid = (
                 existing.get("schema_version") == 2
                 and existing.get("status") == "ready"
-                and existing.get("segmentation_policy") == SEGMENTATION_POLICY
+                and existing.get("segmentation_policy") == segmentation_policy
                 and existing.get("segmentation_source_version")
-                == SEGMENTATION_SOURCE_VERSION
+                == segmentation_source_version
+                and (
+                    source_backend is None
+                    or existing.get("source_backend") == source_backend
+                )
                 and existing.get("subject") == subject
                 and existing.get("target") == target
                 and int(existing.get("source_repeat", -1)) == source_repeat
@@ -123,8 +132,8 @@ def prepare_pair_caches(
     payload: dict[str, object] = {
         "schema_version": 2,
         "status": "ready",
-        "segmentation_policy": SEGMENTATION_POLICY,
-        "segmentation_source_version": SEGMENTATION_SOURCE_VERSION,
+        "segmentation_policy": segmentation_policy,
+        "segmentation_source_version": segmentation_source_version,
         "subject": subject,
         "target": target,
         "source_repeat": source_repeat,
@@ -140,6 +149,8 @@ def prepare_pair_caches(
         "result_fields_removed": True,
         "pair_specific": True,
     }
+    if source_backend is not None:
+        payload["source_backend"] = source_backend
     manifest_path = root / "cache_manifest.json"
     _write_json(manifest_path, payload)
     manifest_path.chmod(0o444)

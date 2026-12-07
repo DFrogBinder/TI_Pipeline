@@ -128,23 +128,31 @@ def run_v3_fixed_replacement_task(
 ) -> dict[str, object]:
     """Execute one of the conditional 800 v3 fixed tasks without placement."""
 
-    if not 0 <= task_index < 800:
-        raise IndexError(f"V3 fixed replacement task index outside 0..799: {task_index}")
-    target_block, local_index = divmod(task_index, 400)
-    target = ("left_hippocampus", "right_m1")[target_block]
-    subject = CANONICAL_SUBJECTS[local_index // 40]
-    task = SimulationTask(
-        subject=subject,
-        target=target,
-        condition="fixed_mesh",
-        repeat=local_index % 40 + 1,
-    )
-    cache_manifest = cache_root / subject / target / "cache_manifest.json"
+    task = v3_fixed_task_identity(task_index)
+    cache_manifest = cache_root / task.subject / task.target / "cache_manifest.json"
     return run_fixed_task(
         task=task,
         cache_manifest=cache_manifest,
         output_root=output_root,
         adapter=adapter or SimNIBS326Adapter(),
         expected_version="3.2.6",
+        expected_segmentation_policy="harmonized_corrected_labels",
+        expected_segmentation_source_version="4.0.1_corrected",
+    )
+
+
+def v3_fixed_task_identity(task_index: int) -> SimulationTask:
+    """Map the production array index to one exact fixed-condition identity."""
+
+    if not 0 <= task_index < 800:
+        raise IndexError(f"V3 fixed replacement task index outside 0..799: {task_index}")
+    target_block, local_index = divmod(task_index, 400)
+    target = ("left_hippocampus", "right_m1")[target_block]
+    subject = CANONICAL_SUBJECTS[local_index // 40]
+    return SimulationTask(
+        subject=subject,
+        target=target,
+        condition="fixed_mesh",
+        repeat=local_index % 40 + 1,
     )
 

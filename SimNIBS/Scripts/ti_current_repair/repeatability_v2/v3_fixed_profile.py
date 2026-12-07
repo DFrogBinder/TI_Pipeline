@@ -1,0 +1,170 @@
+"""Fail-closed operational profile for the harmonised v3 fixed replacement."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+import re
+from typing import Mapping
+
+from .config import CANONICAL_SUBJECTS, TARGETS
+
+
+WORKFLOW = "simnibs326_exact_fixed_geometry_v1"
+SIMNIBS_VERSION = "3.2.6"
+SIMNIBS_MODULE = "SimNIBS/3.2.6-foss-2023a"
+SOURCE_BACKEND = "simnibs-3.2.6-harmonized-corrected-label-v2"
+SHA256 = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _sha256(value: object, label: str) -> str:
+    text = str(value)
+    if SHA256.fullmatch(text) is None:
+        raise ValueError(f"{label} must be a lowercase SHA-256 digest")
+    return text
+
+
+def _new_root(value: object, label: str) -> Path:
+    path = Path(str(value)).expanduser()
+    if path.exists() or path.is_symlink():
+        raise ValueError(f"{label} must be new and isolated: {path}")
+    return path.resolve(strict=False)
+
+
+def _overlap(left: Path, right: Path) -> bool:
+    return left == right or left in right.parents or right in left.parents
+
+
+@dataclass(frozen=True)
+class V3FixedProfile:
+    schema_version: int
+    workflow: str
+    simnibs_version: str
+    simnibs_module: str
+    source_backend: str
+    subjects: tuple[str, ...]
+    targets: tuple[str, ...]
+    repeat_count: int
+    dataset_root: Path
+    dataset_completion_receipt_sha256: str
+    selection_receipt: Path
+    selection_receipt_sha256: str
+    selection_tables: dict[str, Path]
+    geometry_audit_table: Path
+    atlas_paths: dict[str, Path]
+    atlas_sha256: dict[str, str]
+    cache_root: Path
+    output_root: Path
+    campaign_root: Path
+    log_root: Path
+
+    @classmethod
+    def from_mapping(cls, payload: Mapping[str, object]) -> "V3FixedProfile":
+        if int(payload.get("schema_version", -1)) != 1:
+            raise ValueError("schema_version must be 1")
+        if str(payload.get("workflow", "")) != WORKFLOW:
+            raise ValueError(f"workflow must be {WORKFLOW}")
+        if str(payload.get("simnibs_version", "")) != SIMNIBS_VERSION:
+            raise ValueError("v3 fixed replacement requires SimNIBS 3.2.6")
+        if str(payload.get("simnibs_module", "")) != SIMNIBS_MODULE:
+            raise ValueError(f"simnibs_module must be {SIMNIBS_MODULE}")
+        if str(payload.get("source_backend", "")) != SOURCE_BACKEND:
+            raise ValueError(f"source_backend must be {SOURCE_BACKEND}")
+        subjects = tuple(map(str, payload.get("subjects", ())))
+        if subjects != CANONICAL_SUBJECTS:
+            raise ValueError("subjects must equal the canonical cohort")
+        targets = tuple(map(str, payload.get("targets", ())))
+        if targets != TARGETS:
+            raise ValueError(f"targets must equal {TARGETS}")
+        repeat_count = int(payload.get("repeat_count", -1))
+        if repeat_count != 40:
+            raise ValueError("repeat_count must be 40")
+        raw_tables = payload.get("selection_tables")
+        if not isinstance(raw_tables, Mapping) or set(raw_tables) != set(TARGETS):
+            raise ValueError("selection_tables must contain both targets exactly")
+        raw_geometry_audit = str(payload.get("geometry_audit_table", "")).strip()
+        if not raw_geometry_audit:
+            raise ValueError("geometry_audit_table is required")
+        raw_atlases = payload.get("atlas_paths")
+        raw_atlas_hashes = payload.get("atlas_sha256")
+        if (
+            not isinstance(raw_atlases, Mapping)
+            or set(raw_atlases) != set(CANONICAL_SUBJECTS)
+            or not isinstance(raw_atlas_hashes, Mapping)
+            or set(raw_atlas_hashes) != set(CANONICAL_SUBJECTS)
+        ):
+            raise ValueError("atlas_paths and atlas_sha256 must cover the canonical cohort")
+        dataset_root = Path(str(payload.get("dataset_root", ""))).expanduser().resolve(
+            strict=False
+        )
+        selection_receipt = Path(
+            str(payload.get("selection_receipt", ""))
+        ).expanduser().resolve(strict=False)
+        roots = {
+            label: _new_root(payload.get(label, ""), label)
+            for label in ("cache_root", "output_root", "campaign_root", "log_root")
+        }
+        root_values = list(roots.items())
+        for index, (left_name, left) in enumerate(root_values):
+            for right_name, right in root_values[index + 1 :]:
+                if _overlap(left, right):
+                    raise ValueError(
+                        f"{left_name} and {right_name} must be new and isolated"
+                    )
+            if _overlap(left, dataset_root):
+                raise ValueError(f"{left_name} overlaps the read-only dataset root")
+        return cls(
+            schema_version=1,
+            workflow=WORKFLOW,
+            simnibs_version=SIMNIBS_VERSION,
+            simnibs_module=SIMNIBS_MODULE,
+            source_backend=SOURCE_BACKEND,
+            subjects=subjects,
+            targets=targets,
+            repeat_count=repeat_count,
+            dataset_root=dataset_root,
+            dataset_completion_receipt_sha256=_sha256(
+                payload.get("dataset_completion_receipt_sha256"),
+                "dataset_completion_receipt_sha256",
+            ),
+            selection_receipt=selection_receipt,
+            selection_receipt_sha256=_sha256(
+                payload.get("selection_receipt_sha256"),
+                "selection_receipt_sha256",
+            ),
+            selection_tables={
+                target: Path(str(raw_tables[target])).expanduser().resolve(strict=False)
+                for target in TARGETS
+            },
+            geometry_audit_table=Path(
+                raw_geometry_audit
+            ).expanduser().resolve(strict=False),
+            atlas_paths={
+                subject: Path(str(raw_atlases[subject])).expanduser().resolve(
+                    strict=False
+                )
+                for subject in CANONICAL_SUBJECTS
+            },
+            atlas_sha256={
+                subject: _sha256(
+                    raw_atlas_hashes[subject], f"atlas_sha256[{subject}]"
+                )
+                for subject in CANONICAL_SUBJECTS
+            },
+            cache_root=roots["cache_root"],
+            output_root=roots["output_root"],
+            campaign_root=roots["campaign_root"],
+            log_root=roots["log_root"],
+        )
+
+    @property
+    def cache_tasks(self) -> int:
+        return len(self.subjects) * len(self.targets)
+
+    @property
+    def expected_simulations(self) -> int:
+        return self.cache_tasks * self.repeat_count
+
+    @property
+    def expected_component_solves(self) -> int:
+        return self.expected_simulations * 2

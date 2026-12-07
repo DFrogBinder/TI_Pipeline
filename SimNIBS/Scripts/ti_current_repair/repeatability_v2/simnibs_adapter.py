@@ -15,7 +15,7 @@ import json
 from pathlib import Path
 import shutil
 import subprocess
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 import numpy as np
 
@@ -25,6 +25,49 @@ from .inventory import sha256_file
 
 HEAD_VOLUME_TAGS = np.arange(1, 100, dtype=np.int64)
 BRAIN_VOLUME_TAGS = np.asarray([1, 2, 3], dtype=np.int64)
+V3_CAMCAN_TISSUE_CONDUCTIVITIES = {
+    "WM": 0.126,
+    "GM": 0.276,
+    "CSF": 1.65,
+    "Skull": 0.01,
+    "Scalp": 0.465,
+    "Eye": 0.5,
+    "Muscle": 0.16,
+}
+V3_ELECTRODE_STIMULATION_SURFACE_TAGS = (2101, 2102)
+
+
+def grossman_max_ti(e1_original: np.ndarray, e2_original: np.ndarray) -> np.ndarray:
+    """Return the maximal TI envelope used by the established v3 runner."""
+
+    e1_source = require_float64(e1_original, "pair-1 E field")
+    e2_source = require_float64(e2_original, "pair-2 E field")
+    if (
+        e1_source.shape != e2_source.shape
+        or e1_source.ndim != 2
+        or e1_source.shape[1] != 3
+    ):
+        raise ValueError("Pair E fields must have matching N x 3 float64 arrays")
+    e1 = e1_source.copy()
+    e2 = e2_source.copy()
+    swap = np.linalg.norm(e2, axis=1) > np.linalg.norm(e1, axis=1)
+    e1[swap] = e2[swap]
+    e2[swap] = e1_source[swap]
+    oppose = np.sum(e1 * e2, axis=1) < 0
+    e2[oppose] = -e2[oppose]
+    norm1 = np.linalg.norm(e1, axis=1)
+    norm2 = np.linalg.norm(e2, axis=1)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        cos_alpha = np.sum(e1 * e2, axis=1) / (norm1 * norm2)
+        envelope = (
+            2.0
+            * np.linalg.norm(np.cross(e2, e1 - e2), axis=1)
+            / np.linalg.norm(e1 - e2, axis=1)
+        )
+    aligned = norm2 <= norm1 * cos_alpha
+    envelope[aligned] = 2.0 * norm2[aligned]
+    envelope[(norm1 == 0.0) & (norm2 == 0.0)] = 0.0
+    return require_float64(envelope, "TImax field")
 
 
 def _run_command(command: list[str], cwd: Path) -> None:
@@ -299,6 +342,11 @@ class SimNIBS46Adapter:
         self.mesh_io.write_msh(mesh, str(output))
         return output
 
+    def _element_data(self, values: np.ndarray, mesh: object) -> object:
+        return self.mesh_io.ElementData(
+            values, name="conductivity", mesh=mesh
+        )
+
     def solve_existing_mesh(self, geometry: Path, output: Path, metadata: dict) -> Path:
         mesh = self.mesh_io.read_msh(str(geometry))
         conductivity_by_tag = {
@@ -309,7 +357,7 @@ class SimNIBS46Adapter:
             [conductivity_by_tag.get(int(tag), 0.0) for tag in mesh.elm.tag1],
             dtype=np.float64,
         )
-        cond = self.mesh_io.ElementData(conductivities, name="conductivity", mesh=mesh)
+        cond = self._element_data(conductivities, mesh)
         tdcs_parameters = inspect.signature(self.fem.tdcs).parameters
         tdcs_var_kwargs = any(
             parameter.kind is inspect.Parameter.VAR_KEYWORD
@@ -409,6 +457,160 @@ class SimNIBS326Adapter(SimNIBS46Adapter):
     """SimNIBS 3.2.6 existing-mesh adapter with signature-aware kwargs."""
 
     version = "3.2.6"
+
+    def __init__(
+        self,
+        *,
+        fem_module: Any = None,
+        mesh_io_module: Any = None,
+        sim_struct_module: Any = None,
+        ti_function: Callable[[np.ndarray, np.ndarray], np.ndarray] | None = None,
+    ) -> None:
+        if fem_module is None or mesh_io_module is None:
+            from simnibs.simulation import fem  # type: ignore
+
+            try:
+                from simnibs import mesh_io, sim_struct  # type: ignore
+            except ImportError:
+                from simnibs.msh import mesh_io  # type: ignore
+                from simnibs.simulation import sim_struct  # type: ignore
+            fem_module = fem
+            mesh_io_module = mesh_io
+            sim_struct_module = sim_struct
+        super().__init__(
+            fem_module=fem_module,
+            mesh_io_module=mesh_io_module,
+            ti_function=ti_function or grossman_max_ti,
+        )
+        self.sim_struct = sim_struct_module
+
+    def _element_data(self, values: np.ndarray, mesh: object) -> object:
+        constructor = self.mesh_io.ElementData
+        parameters = inspect.signature(constructor).parameters
+        kwargs: dict[str, object] = {}
+        if "name" in parameters:
+            kwargs["name"] = "conductivity"
+        elif "field_name" in parameters:
+            kwargs["field_name"] = "conductivity"
+        if "mesh" in parameters:
+            kwargs["mesh"] = mesh
+        conductivity = constructor(values, **kwargs)
+        if getattr(conductivity, "mesh", None) is None:
+            conductivity.mesh = mesh
+        return conductivity
+
+    def solver_metadata(
+        self,
+        source: Path,
+        *,
+        pair: int,
+        stimulation: Mapping[str, object],
+    ) -> dict[str, object]:
+        """Recover the exact v3 fixed-solver contract from a source mesh.
+
+        This method does not call ``SESSION``, electrode preparation or
+        placement.  It replays the conductivity-list settings used by the
+        established 3.2.6 runner, then projects them onto the already
+        electrode-augmented source mesh with ``cond2elmdata``.
+        """
+
+        if pair not in (1, 2):
+            raise ValueError(f"Pair must be 1 or 2, observed {pair}")
+        if not source.is_file() or source.is_symlink():
+            raise FileNotFoundError(f"Missing or unsafe v3 source mesh: {source}")
+        pair_config = stimulation.get(f"pair{pair}")
+        electrode = stimulation.get("electrode")
+        if not isinstance(pair_config, Mapping) or not isinstance(
+            electrode, Mapping
+        ):
+            raise ValueError("V3 stimulation provenance is incomplete")
+        anode = str(pair_config.get("anode", "")).strip()
+        cathode = str(pair_config.get("cathode", "")).strip()
+        current = float(pair_config.get("current_a", np.nan))
+        electrode_conductivity = float(electrode.get("conductivity", np.nan))
+        if (
+            not anode
+            or not cathode
+            or not np.isfinite(current)
+            or current <= 0.0
+            or not np.isfinite(electrode_conductivity)
+            or electrode_conductivity <= 0.0
+        ):
+            raise ValueError("V3 stimulation currents or electrodes are invalid")
+
+        mesh = self.mesh_io.read_msh(str(source))
+        tags = np.asarray(mesh.elm.tag1, dtype=np.int64)
+        element_types = np.asarray(mesh.elm.elm_type, dtype=np.int64)
+        if (
+            tags.ndim != 1
+            or element_types.shape != tags.shape
+            or not np.any(element_types == 4)
+        ):
+            raise ValueError("V3 source mesh lacks a valid tetrahedral inventory")
+        triangles = element_types == 2
+        stimulation_surfaces = sorted(
+            int(tag)
+            for tag in np.unique(tags[triangles])
+            if 2100 < int(tag) < 2200
+        )
+        if stimulation_surfaces != list(V3_ELECTRODE_STIMULATION_SURFACE_TAGS):
+            raise ValueError(
+                "V3 source mesh lacks exactly two electrode stimulation surfaces "
+                f"{list(V3_ELECTRODE_STIMULATION_SURFACE_TAGS)}; observed "
+                f"{stimulation_surfaces}"
+            )
+
+        tdcs_type = getattr(self.sim_struct, "TDCSLIST", None)
+        if not callable(tdcs_type):
+            raise ValueError("SimNIBS 3.2.6 TDCSLIST is unavailable")
+        tdcs = tdcs_type()
+        tdcs.mesh = mesh
+        tdcs.currents = [current, -current]
+        overrides = {
+            **V3_CAMCAN_TISSUE_CONDUCTIVITIES,
+            "Saline": electrode_conductivity,
+        }
+        runtime_names: list[str] = []
+        for conductivity in tdcs.cond:
+            name = str(getattr(conductivity, "name", ""))
+            if name in overrides:
+                conductivity.value = float(overrides[name])
+                runtime_names.append(name)
+        cond2elmdata = getattr(tdcs, "cond2elmdata", None)
+        if not callable(cond2elmdata):
+            raise ValueError("SimNIBS 3.2.6 TDCSLIST.cond2elmdata is unavailable")
+        conductivity = cond2elmdata(mesh)
+        conductivity_values = require_float64(
+            conductivity.value, "v3 source-mesh conductivity"
+        )
+        if conductivity_values.shape != tags.shape:
+            raise ValueError("V3 source-mesh conductivity does not cover every element")
+        tetrahedra = element_types == 4
+        volume_values = conductivity_values[tetrahedra]
+        if not np.isfinite(volume_values).all() or np.any(volume_values < 0.0):
+            raise ValueError("V3 tetrahedral conductivities must be finite and non-negative")
+        conductivity_by_tag: dict[str, float] = {}
+        for tag in np.unique(tags[tetrahedra]):
+            values = conductivity_values[tetrahedra & (tags == tag)]
+            unique = np.unique(values)
+            if len(unique) != 1:
+                raise ValueError(f"Conductivity varies within element tag {int(tag)}")
+            value = float(unique[0])
+            if value != 0.0:
+                conductivity_by_tag[str(int(tag))] = value
+        if not conductivity_by_tag:
+            raise ValueError("V3 source mesh has no conductive tetrahedral tags")
+        return {
+            "pair": pair,
+            "currents_a": list(tdcs.currents),
+            "conductivity_by_tag": conductivity_by_tag,
+            "electrode_surface_tags": stimulation_surfaces,
+            "electrode_names": [anode, cathode],
+            "solver_options": getattr(tdcs, "solver_options", None),
+            "n_workers": 8,
+            "conductivity_runtime_names": sorted(runtime_names),
+            "electrode_placement_invoked": False,
+        }
 
 
 class SimNIBS46RemeshAdapter(SimNIBS46Adapter):

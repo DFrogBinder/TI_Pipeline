@@ -18,8 +18,10 @@ from ti_current_repair.repeatability_v2.simnibs_adapter import (
     grossman_max_ti,
 )
 from ti_current_repair.repeatability_v2.v3_fixed_campaign import (
+    build_v3_source_inventory,
     build_v3_fixed_stage_plan,
     build_v3_fixed_wave_plan,
+    extract_v3_fixed_task,
     prepare_v3_fixed_caches,
     select_v3_cache_sources,
     validate_v3_fixed_records,
@@ -164,6 +166,12 @@ def _write_selected_source(
                         "cathode": "P8",
                         "current_a": 0.0015,
                     },
+                    "electrode": {
+                        "radius_mm": 10.0,
+                        "thickness_mm": 2.0,
+                        "shape": "ellipse",
+                        "conductivity": 1.4,
+                    },
                 },
                 "simnibs_326_harmonized_runtime": HARMONIZED_RUNTIME,
             }
@@ -207,6 +215,7 @@ def test_selected_source_requires_exact_harmonized_manifest_and_pair_meshes(
         ("missing_pair", "pair-2"),
         ("symlink_pair", "symbolic"),
         ("wrong_runtime", "harmonized runtime"),
+        ("missing_electrode", "stimulation provenance"),
     ),
 )
 def test_selected_source_rejects_unsafe_or_changed_provenance(
@@ -223,7 +232,7 @@ def test_selected_source_rejects_unsafe_or_changed_provenance(
     )
     ti = Path(str(selection["source_msh_path"]))
     pair2 = ti.with_name(f"{CANONICAL_SUBJECTS[0]}_TDCS_2_scalar.msh")
-    manifest = ti.parents[3] / "task_manifest.json"
+    manifest = ti.parents[4] / "task_manifest.json"
     if damage == "changed_ti":
         ti.write_text("changed", encoding="utf-8")
     elif damage == "missing_pair":
@@ -235,8 +244,87 @@ def test_selected_source_rejects_unsafe_or_changed_provenance(
         payload = json.loads(manifest.read_text(encoding="utf-8"))
         payload["simnibs_326_harmonized_runtime"]["backend"] = "wrong"
         manifest.write_text(json.dumps(payload), encoding="utf-8")
+    elif damage == "missing_electrode":
+        payload = json.loads(manifest.read_text(encoding="utf-8"))
+        payload["stimulation"].pop("electrode")
+        manifest.write_text(json.dumps(payload), encoding="utf-8")
     with pytest.raises((ValueError, FileNotFoundError), match=match):
         validate_v3_source_selection(selection, dataset_root=dataset)
+
+
+def _write_full_source_inventory(
+    dataset: Path,
+) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
+    metric_rows: list[dict[str, object]] = []
+    geometry_rows: list[dict[str, object]] = []
+    for target in TARGETS:
+        for subject in CANONICAL_SUBJECTS:
+            for repeat in range(1, 41):
+                source = _write_selected_source(
+                    dataset,
+                    subject=subject,
+                    target=target,
+                    repeat=repeat,
+                )
+                ti = Path(str(source["source_msh_path"]))
+                manifest = ti.parents[4] / "task_manifest.json"
+                metric_rows.append(
+                    {
+                        **source,
+                        "roi_median_v_per_m": float(repeat),
+                        "version": "simnibs326",
+                        "condition": "remesh",
+                        "simnibs_version": "3.2.6",
+                        "preliminary": True,
+                        "schema_version": 2,
+                        "outcome_mode": "ti_target",
+                        "stored_field_dtype": "float64",
+                        "analysis_dtype": "float64",
+                    }
+                )
+                for pair in (1, 2):
+                    component = ti.with_name(f"{subject}_TDCS_{pair}_scalar.msh")
+                    geometry_rows.append(
+                        {
+                            "subject": subject,
+                            "version": "simnibs326",
+                            "target": target,
+                            "condition": "remesh",
+                            "repeat": repeat,
+                            "repeat_tag": f"repeat_{repeat:03d}",
+                            "simnibs_version": "3.2.6",
+                            "preliminary": True,
+                            "pair": pair,
+                            "geometry_sha256": hashlib.sha256(
+                                f"{subject}:{target}:{repeat}:{pair}".encode()
+                            ).hexdigest(),
+                            "source_msh_path": str(component),
+                            "source_msh_sha256": _sha256(component),
+                            "task_manifest": str(manifest),
+                            "task_manifest_sha256": _sha256(manifest),
+                        }
+                    )
+    return metric_rows, geometry_rows
+
+
+def test_full_v3_source_inventory_hashes_all_2400_native_meshes(
+    tmp_path: Path,
+) -> None:
+    dataset = tmp_path / "dataset"
+    metric_rows, geometry_rows = _write_full_source_inventory(dataset)
+    inventory = build_v3_source_inventory(
+        metric_rows, geometry_rows, dataset_root=dataset
+    )
+    assert inventory["status"] == "ready"
+    assert inventory["ti_meshes"] == 800
+    assert inventory["component_meshes"] == 1600
+    assert len(inventory["selections"]) == 20
+    assert {row["repeat"] for row in inventory["selections"]} == {20}
+
+    changed = Path(str(geometry_rows[-1]["source_msh_path"]))
+    changed.write_text("changed", encoding="utf-8")
+    with pytest.raises(ValueError, match="mesh hash"):
+        build_v3_source_inventory(metric_rows, geometry_rows, dataset_root=dataset)
 
 
 class _CacheAdapter:
@@ -348,6 +436,12 @@ def _profile_payload(tmp_path: Path) -> dict[str, object]:
             target: str(tmp_path / "selection" / f"{target}.csv")
             for target in TARGETS
         },
+        "geometry_audit_table": str(tmp_path / "selection" / "geometry_audit.csv"),
+        "atlas_paths": {
+            subject: str(tmp_path / "atlases" / f"{subject}.nii.gz")
+            for subject in CANONICAL_SUBJECTS
+        },
+        "atlas_sha256": {subject: "c" * 64 for subject in CANONICAL_SUBJECTS},
         "cache_root": str(tmp_path / "new-cache"),
         "output_root": str(tmp_path / "new-output"),
         "campaign_root": str(tmp_path / "new-campaign"),
@@ -361,6 +455,8 @@ def test_v3_profile_pins_full_scope_and_new_isolated_roots(tmp_path: Path) -> No
     assert profile.expected_component_solves == 1600
     assert profile.cache_tasks == 20
     assert profile.simnibs_module == "SimNIBS/3.2.6-foss-2023a"
+    assert profile.geometry_audit_table.name == "geometry_audit.csv"
+    assert set(profile.atlas_paths) == set(CANONICAL_SUBJECTS)
 
 
 @pytest.mark.parametrize("field", ("cache_root", "output_root", "campaign_root"))
@@ -380,6 +476,63 @@ def test_v3_profile_rejects_wrong_version_or_cohort(tmp_path: Path) -> None:
     payload["subjects"] = list(CANONICAL_SUBJECTS[:-1])
     with pytest.raises(ValueError, match="canonical cohort"):
         V3FixedProfile.from_mapping(payload)
+
+
+def test_v3_native_extraction_uses_hash_bound_atlas_and_fixed_manifest(
+    tmp_path: Path,
+) -> None:
+    payload = _profile_payload(tmp_path)
+    for subject, raw_path in payload["atlas_paths"].items():
+        atlas = Path(raw_path)
+        atlas.parent.mkdir(parents=True, exist_ok=True)
+        atlas.write_text(f"atlas:{subject}", encoding="utf-8")
+        payload["atlas_sha256"][subject] = _sha256(atlas)
+    profile = V3FixedProfile.from_mapping(payload)
+    task_root = (
+        profile.output_root
+        / CANONICAL_SUBJECTS[0]
+        / TARGETS[0]
+        / "fixed_mesh"
+        / "repeat_001"
+    )
+    task_root.mkdir(parents=True)
+    manifest = task_root / "task_manifest.json"
+    manifest.write_text(
+        json.dumps(
+            {
+                "status": "complete",
+                "simnibs_version": "3.2.6",
+                "subject": CANONICAL_SUBJECTS[0],
+                "target": TARGETS[0],
+                "condition": "fixed_mesh",
+                "repeat": 1,
+                "repeat_tag": "repeat_001",
+                "electrode_placement_invoked": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+    calls: list[dict[str, Path]] = []
+
+    def extractor(**kwargs):
+        calls.append(kwargs)
+        return {"status": "complete"}
+
+    result = extract_v3_fixed_task(profile, 0, extractor=extractor)
+    assert result == {"status": "complete"}
+    assert calls == [
+        {
+            "manifest_path": manifest,
+            "atlas_path": profile.atlas_paths[CANONICAL_SUBJECTS[0]],
+            "output_root": task_root / "_native_metrics",
+        }
+    ]
+
+    profile.atlas_paths[CANONICAL_SUBJECTS[0]].write_text(
+        "changed", encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="atlas hash"):
+        extract_v3_fixed_task(profile, 0, extractor=extractor)
 
 
 def test_v3_adapter_handles_legacy_elementdata_and_fem_signatures(
@@ -456,6 +609,144 @@ def test_v3_adapter_handles_legacy_elementdata_and_fem_signatures(
     assert calls["written_dtype"] == np.dtype(np.float64)
 
 
+def _v3_solver_metadata_fixture(
+    tmp_path: Path,
+    *,
+    conductivity_values: np.ndarray | None = None,
+    surface_tags: tuple[int, ...] = (2101, 2102, 1501),
+) -> tuple[SimNIBS326Adapter, Path, dict[str, object]]:
+    tetra_tags = (1, 1, 2, 501)
+    tags = np.asarray((*tetra_tags, *surface_tags), dtype=np.int64)
+    element_types = np.asarray(
+        (*(4 for _ in tetra_tags), *(2 for _ in surface_tags)), dtype=np.int64
+    )
+    mesh = SimpleNamespace(
+        elm=SimpleNamespace(tag1=tags, elm_type=element_types),
+    )
+    values = (
+        np.asarray(
+            [0.126, 0.126, 0.276, 1.4, *(0.0 for _ in surface_tags)],
+            dtype=np.float64,
+        )
+        if conductivity_values is None
+        else conductivity_values
+    )
+
+    class MeshIO:
+        @staticmethod
+        def read_msh(path: str):
+            return mesh
+
+    class TDCSList:
+        def __init__(self):
+            self.mesh = None
+            self.currents = []
+            self.solver_options = "-ksp_type cg"
+            self.cond = [
+                SimpleNamespace(name="WM", value=999.0),
+                SimpleNamespace(name="GM", value=999.0),
+                SimpleNamespace(name="CSF", value=999.0),
+                SimpleNamespace(name="Skull", value=999.0),
+                SimpleNamespace(name="Scalp", value=999.0),
+                SimpleNamespace(name="Eye", value=999.0),
+                SimpleNamespace(name="Muscle", value=999.0),
+                SimpleNamespace(name="Saline", value=999.0),
+            ]
+
+        def cond2elmdata(self, source_mesh):
+            assert source_mesh is mesh
+            assert self.mesh is mesh
+            assert {item.name: item.value for item in self.cond} == {
+                "WM": 0.126,
+                "GM": 0.276,
+                "CSF": 1.65,
+                "Skull": 0.01,
+                "Scalp": 0.465,
+                "Eye": 0.5,
+                "Muscle": 0.16,
+                "Saline": 1.4,
+            }
+            return SimpleNamespace(value=values)
+
+    geometry = tmp_path / "pair-geometry.msh"
+    geometry.write_text("geometry", encoding="utf-8")
+    adapter = SimNIBS326Adapter(
+        fem_module=SimpleNamespace(),
+        mesh_io_module=MeshIO,
+        sim_struct_module=SimpleNamespace(TDCSLIST=TDCSList),
+    )
+    stimulation = {
+        "pair1": {"anode": "F8", "cathode": "P7", "current_a": 0.002},
+        "pair2": {"anode": "F7", "cathode": "P8", "current_a": 0.0015},
+        "electrode": {
+            "radius_mm": 10.0,
+            "thickness_mm": 2.0,
+            "shape": "ellipse",
+            "conductivity": 1.4,
+        },
+    }
+    return adapter, geometry, stimulation
+
+
+def test_v3_solver_metadata_replays_source_conductivities_without_placement(
+    tmp_path: Path,
+) -> None:
+    adapter, geometry, stimulation = _v3_solver_metadata_fixture(tmp_path)
+    metadata = adapter.solver_metadata(
+        geometry, pair=1, stimulation=stimulation
+    )
+    assert metadata == {
+        "pair": 1,
+        "currents_a": [0.002, -0.002],
+        "conductivity_by_tag": {"1": 0.126, "2": 0.276, "501": 1.4},
+        "electrode_surface_tags": [2101, 2102],
+        "electrode_names": ["F8", "P7"],
+        "solver_options": "-ksp_type cg",
+        "n_workers": 8,
+        "conductivity_runtime_names": [
+            "CSF",
+            "Eye",
+            "GM",
+            "Muscle",
+            "Saline",
+            "Scalp",
+            "Skull",
+            "WM",
+        ],
+        "electrode_placement_invoked": False,
+    }
+
+
+@pytest.mark.parametrize(
+    ("damage", "match"),
+    (
+        ("vary_within_tag", "varies within element tag 1"),
+        ("missing_surface", "electrode stimulation surfaces"),
+        ("non_float64", "float64"),
+    ),
+)
+def test_v3_solver_metadata_fails_closed_on_ambiguous_source_mesh(
+    tmp_path: Path, damage: str, match: str
+) -> None:
+    values = None
+    surface_tags = (2101, 2102, 1501)
+    if damage == "vary_within_tag":
+        values = np.asarray(
+            [0.126, 0.127, 0.276, 1.4, 0.0, 0.0, 0.0], dtype=np.float64
+        )
+    elif damage == "missing_surface":
+        surface_tags = (2101, 1501)
+    elif damage == "non_float64":
+        values = np.asarray(
+            [0.126, 0.126, 0.276, 1.4, 0.0, 0.0, 0.0], dtype=np.float32
+        )
+    adapter, geometry, stimulation = _v3_solver_metadata_fixture(
+        tmp_path, conductivity_values=values, surface_tags=surface_tags
+    )
+    with pytest.raises(ValueError, match=match):
+        adapter.solver_metadata(geometry, pair=1, stimulation=stimulation)
+
+
 def test_grossman_maximum_envelope_matches_fixed_vector_fixture() -> None:
     first = np.asarray(
         [[1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
@@ -510,6 +801,11 @@ def _validation_records() -> tuple[list[dict], list[dict], list[dict]]:
                     "status": "ready",
                     "subject": subject,
                     "target": target,
+                    "segmentation_policy": "harmonized_corrected_labels",
+                    "segmentation_source_version": "4.0.1_corrected",
+                    "source_backend": HARMONIZED_RUNTIME["backend"],
+                    "result_fields_removed": True,
+                    "pair_specific": True,
                     "geometry_sha256": hashes,
                     "pair_caches": {"1": "pair1.msh", "2": "pair2.msh"},
                 }
@@ -530,6 +826,17 @@ def _validation_records() -> tuple[list[dict], list[dict], list[dict]]:
                         },
                         "ti_msh_path": f"{subject}-{target}-{repeat}-TI.msh",
                         "electrode_placement_invoked": False,
+                        "events": [
+                            {
+                                "operation": "existing_mesh_component_solved",
+                                "pair": 1,
+                            },
+                            {
+                                "operation": "existing_mesh_component_solved",
+                                "pair": 2,
+                            },
+                            {"operation": "ti_combined"},
+                        ],
                     }
                 )
                 for pair in (1, 2):

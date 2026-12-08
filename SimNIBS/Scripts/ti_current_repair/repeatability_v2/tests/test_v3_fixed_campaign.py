@@ -443,6 +443,39 @@ def test_cache_preparation_builds_20_manifests_and_40_pair_meshes(
             assert "field:" not in path.read_text(encoding="utf-8")
 
 
+def test_cache_preparation_accepts_richer_validated_runtime(tmp_path: Path) -> None:
+    dataset = tmp_path / "dataset"
+    source = _write_selected_source(
+        dataset,
+        subject=CANONICAL_SUBJECTS[0],
+        target=TARGETS[0],
+        repeat=20,
+    )
+    ti = Path(str(source["source_msh_path"]))
+    manifest = ti.parents[4] / "task_manifest.json"
+    payload = json.loads(manifest.read_text(encoding="utf-8"))
+    payload["simnibs_326_harmonized_runtime"] = {
+        **HARMONIZED_RUNTIME,
+        "config": "/campaign/_pipeline/configs/remesh_only.json",
+        "harmonized_map_sha256": "a" * 64,
+        "headmodel_manifest_sha256": "b" * 64,
+        "headmodel_marker_sha256": "c" * 64,
+        "headmodel_promotion_sha256": "d" * 64,
+        "headmodel_root": "/campaign/headmodels",
+    }
+    manifest.write_text(json.dumps(payload), encoding="utf-8")
+    selection = validate_v3_source_selection(source, dataset_root=dataset)
+
+    caches = prepare_v3_fixed_caches(
+        [selection],
+        cache_root=tmp_path / "cache",
+        adapter=_CacheAdapter(),
+    )
+
+    assert len(caches) == 1
+    assert caches[0]["status"] == "ready"
+
+
 def test_cache_preparation_refuses_incomplete_existing_cell(tmp_path: Path) -> None:
     dataset = tmp_path / "dataset"
     selection = validate_v3_source_selection(
@@ -718,7 +751,7 @@ def _v3_solver_metadata_fixture(
     conductivity_values: np.ndarray | None = None,
     surface_tags: tuple[int, ...] = (2101, 2102, 1501),
 ) -> tuple[SimNIBS326Adapter, Path, dict[str, object]]:
-    tetra_tags = (1, 1, 2, 501)
+    tetra_tags = (1, 1, 2, 501, 502)
     tags = np.asarray((*tetra_tags, *surface_tags), dtype=np.int64)
     element_types = np.asarray(
         (*(4 for _ in tetra_tags), *(2 for _ in surface_tags)), dtype=np.int64
@@ -728,7 +761,7 @@ def _v3_solver_metadata_fixture(
     )
     values = (
         np.asarray(
-            [0.126, 0.126, 0.276, 1.4, *(0.0 for _ in surface_tags)],
+            [0.126, 0.126, 0.276, 1.4, 1.4, *(0.0 for _ in surface_tags)],
             dtype=np.float64,
         )
         if conductivity_values is None
@@ -745,7 +778,7 @@ def _v3_solver_metadata_fixture(
             self.mesh = None
             self.currents = []
             self.solver_options = "-ksp_type cg"
-            self.cond = [
+            standard = [
                 SimpleNamespace(name="WM", value=999.0),
                 SimpleNamespace(name="GM", value=999.0),
                 SimpleNamespace(name="CSF", value=999.0),
@@ -755,11 +788,19 @@ def _v3_solver_metadata_fixture(
                 SimpleNamespace(name="Muscle", value=999.0),
                 SimpleNamespace(name="Saline", value=999.0),
             ]
+            self.cond = [
+                SimpleNamespace(name=None, value=None) for _ in range(1000)
+            ]
+            self.cond[: len(standard)] = standard
 
         def cond2elmdata(self, source_mesh):
             assert source_mesh is mesh
             assert self.mesh is mesh
-            assert {item.name: item.value for item in self.cond} == {
+            assert {
+                item.name: item.value
+                for item in self.cond
+                if item.name is not None
+            } == {
                 "WM": 0.126,
                 "GM": 0.276,
                 "CSF": 1.65,
@@ -769,6 +810,8 @@ def _v3_solver_metadata_fixture(
                 "Muscle": 0.16,
                 "Saline": 1.4,
             }
+            assert self.cond[500].value == 1.4
+            assert self.cond[501].value == 1.4
             return SimpleNamespace(value=values)
 
     geometry = tmp_path / "pair-geometry.msh"
@@ -801,7 +844,12 @@ def test_v3_solver_metadata_replays_source_conductivities_without_placement(
     assert metadata == {
         "pair": 1,
         "currents_a": [0.002, -0.002],
-        "conductivity_by_tag": {"1": 0.126, "2": 0.276, "501": 1.4},
+        "conductivity_by_tag": {
+            "1": 0.126,
+            "2": 0.276,
+            "501": 1.4,
+            "502": 1.4,
+        },
         "electrode_surface_tags": [2101, 2102],
         "electrode_names": ["F8", "P7"],
         "solver_options": "-ksp_type cg",
@@ -835,13 +883,15 @@ def test_v3_solver_metadata_fails_closed_on_ambiguous_source_mesh(
     surface_tags = (2101, 2102, 1501)
     if damage == "vary_within_tag":
         values = np.asarray(
-            [0.126, 0.127, 0.276, 1.4, 0.0, 0.0, 0.0], dtype=np.float64
+            [0.126, 0.127, 0.276, 1.4, 1.4, 0.0, 0.0, 0.0],
+            dtype=np.float64,
         )
     elif damage == "missing_surface":
         surface_tags = (2101, 1501)
     elif damage == "non_float64":
         values = np.asarray(
-            [0.126, 0.126, 0.276, 1.4, 0.0, 0.0, 0.0], dtype=np.float32
+            [0.126, 0.126, 0.276, 1.4, 1.4, 0.0, 0.0, 0.0],
+            dtype=np.float32,
         )
     adapter, geometry, stimulation = _v3_solver_metadata_fixture(
         tmp_path, conductivity_values=values, surface_tags=surface_tags

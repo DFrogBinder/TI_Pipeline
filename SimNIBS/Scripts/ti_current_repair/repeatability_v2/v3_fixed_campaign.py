@@ -32,6 +32,12 @@ EXPECTED_RUNTIME = {
 }
 
 
+def _runtime_matches_expected(runtime: object) -> bool:
+    return isinstance(runtime, Mapping) and all(
+        runtime.get(key) == value for key, value in EXPECTED_RUNTIME.items()
+    )
+
+
 def _sha256(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as handle:
@@ -72,9 +78,7 @@ def _read_v3_source_manifest(
     if any(manifest.get(key) != value for key, value in expected_identity.items()):
         raise ValueError(f"Source task manifest identity differs: {manifest_path}")
     runtime = manifest.get(RUNTIME_KEY)
-    if not isinstance(runtime, Mapping) or any(
-        runtime.get(key) != value for key, value in EXPECTED_RUNTIME.items()
-    ):
+    if not _runtime_matches_expected(runtime):
         raise ValueError(f"Source lacks the exact harmonized runtime: {manifest_path}")
     stimulation = manifest.get("stimulation")
     if not isinstance(stimulation, Mapping) or any(
@@ -354,7 +358,9 @@ def prepare_v3_fixed_caches(
     seen: set[tuple[str, str]] = set()
     for raw in selections:
         selection = dict(raw)
-        if selection.get("status") != "ready" or selection.get("runtime") != EXPECTED_RUNTIME:
+        if selection.get("status") != "ready" or not _runtime_matches_expected(
+            selection.get("runtime")
+        ):
             raise ValueError("V3 cache source has not passed source validation")
         subject = str(selection["subject"])
         target = str(selection["target"])

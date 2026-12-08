@@ -35,6 +35,7 @@ V3_CAMCAN_TISSUE_CONDUCTIVITIES = {
     "Muscle": 0.16,
 }
 V3_ELECTRODE_STIMULATION_SURFACE_TAGS = (2101, 2102)
+V3_ELECTRODE_VOLUME_TAGS = (501, 502)
 
 
 def grossman_max_ti(e1_original: np.ndarray, e2_original: np.ndarray) -> np.ndarray:
@@ -547,6 +548,18 @@ class SimNIBS326Adapter(SimNIBS46Adapter):
             or not np.any(element_types == 4)
         ):
             raise ValueError("V3 source mesh lacks a valid tetrahedral inventory")
+        tetrahedra = element_types == 4
+        electrode_volume_tags = sorted(
+            int(tag)
+            for tag in np.unique(tags[tetrahedra])
+            if 500 < int(tag) < 600
+        )
+        if electrode_volume_tags != list(V3_ELECTRODE_VOLUME_TAGS):
+            raise ValueError(
+                "V3 source mesh lacks exactly two electrode volumes "
+                f"{list(V3_ELECTRODE_VOLUME_TAGS)}; observed "
+                f"{electrode_volume_tags}"
+            )
         triangles = element_types == 2
         stimulation_surfaces = sorted(
             int(tag)
@@ -576,6 +589,19 @@ class SimNIBS326Adapter(SimNIBS46Adapter):
             if name in overrides:
                 conductivity.value = float(overrides[name])
                 runtime_names.append(name)
+        for tag in V3_ELECTRODE_VOLUME_TAGS:
+            index = tag - 1
+            if index >= len(tdcs.cond):
+                raise ValueError(
+                    f"SimNIBS 3.2.6 conductivity list lacks electrode tag {tag}"
+                )
+            entry = tdcs.cond[index]
+            existing = getattr(entry, "value", None)
+            if existing is not None and float(existing) != electrode_conductivity:
+                raise ValueError(
+                    f"Electrode tag {tag} conductivity differs from stimulation provenance"
+                )
+            entry.value = electrode_conductivity
         cond2elmdata = getattr(tdcs, "cond2elmdata", None)
         if not callable(cond2elmdata):
             raise ValueError("SimNIBS 3.2.6 TDCSLIST.cond2elmdata is unavailable")
@@ -585,7 +611,6 @@ class SimNIBS326Adapter(SimNIBS46Adapter):
         )
         if conductivity_values.shape != tags.shape:
             raise ValueError("V3 source-mesh conductivity does not cover every element")
-        tetrahedra = element_types == 4
         volume_values = conductivity_values[tetrahedra]
         if not np.isfinite(volume_values).all() or np.any(volume_values < 0.0):
             raise ValueError("V3 tetrahedral conductivities must be finite and non-negative")

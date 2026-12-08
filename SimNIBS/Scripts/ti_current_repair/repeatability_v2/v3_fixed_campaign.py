@@ -72,7 +72,9 @@ def _read_v3_source_manifest(
     if any(manifest.get(key) != value for key, value in expected_identity.items()):
         raise ValueError(f"Source task manifest identity differs: {manifest_path}")
     runtime = manifest.get(RUNTIME_KEY)
-    if runtime != EXPECTED_RUNTIME:
+    if not isinstance(runtime, Mapping) or any(
+        runtime.get(key) != value for key, value in EXPECTED_RUNTIME.items()
+    ):
         raise ValueError(f"Source lacks the exact harmonized runtime: {manifest_path}")
     stimulation = manifest.get("stimulation")
     if not isinstance(stimulation, Mapping) or any(

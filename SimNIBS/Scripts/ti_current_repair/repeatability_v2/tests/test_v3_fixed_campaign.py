@@ -223,6 +223,36 @@ def test_selected_source_requires_exact_harmonized_manifest_and_pair_meshes(
     assert set(result["component_geometry_paths"]) == {"1", "2"}
 
 
+def test_selected_source_accepts_and_retains_richer_harmonized_runtime(
+    tmp_path: Path,
+) -> None:
+    dataset = tmp_path / "dataset"
+    selection = _write_selected_source(
+        dataset,
+        subject=CANONICAL_SUBJECTS[0],
+        target=TARGETS[0],
+        repeat=20,
+    )
+    ti = Path(str(selection["source_msh_path"]))
+    manifest = ti.parents[4] / "task_manifest.json"
+    payload = json.loads(manifest.read_text(encoding="utf-8"))
+    runtime = {
+        **HARMONIZED_RUNTIME,
+        "config": "/campaign/_pipeline/configs/remesh_only.json",
+        "harmonized_map_sha256": "a" * 64,
+        "headmodel_manifest_sha256": "b" * 64,
+        "headmodel_marker_sha256": "c" * 64,
+        "headmodel_promotion_sha256": "d" * 64,
+        "headmodel_root": "/campaign/headmodels",
+    }
+    payload["simnibs_326_harmonized_runtime"] = runtime
+    manifest.write_text(json.dumps(payload), encoding="utf-8")
+
+    result = validate_v3_source_selection(selection, dataset_root=dataset)
+
+    assert result["runtime"] == runtime
+
+
 @pytest.mark.parametrize(
     ("damage", "match"),
     (

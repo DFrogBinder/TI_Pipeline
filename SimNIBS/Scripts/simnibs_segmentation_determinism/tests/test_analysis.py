@@ -176,6 +176,7 @@ def test_semantic_artifact_classes_do_not_follow_storage_dtype(tmp_path):
     assert infer_artifact_kind("simnibs326_headreco", "T1fs_conform.nii.gz", intensity) == "intensity"
     assert infer_artifact_kind("simnibs326_headreco", "segment/spm/binarized/c1T1fs_conform_bin.nii.gz", scaled_probability) == "discrete"
     assert infer_artifact_kind("simnibs401_charm", "tissue_labeling_upsampled.nii.gz", scaled_probability) == "discrete"
+    assert infer_artifact_kind("simnibs460_charm", "tissue_labeling_upsampled.nii.gz", scaled_probability) == "discrete"
 
     repeats = {
         index: {"segment/spm/c1T1fs_conform.nii": scaled_probability}

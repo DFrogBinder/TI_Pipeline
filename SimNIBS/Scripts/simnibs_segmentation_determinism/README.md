@@ -94,6 +94,60 @@ If a submission command fails and leaves `submission.lock`, do not remove it
 or rerun automatically: audit `job_ids.tsv`, `submission.json`, `squeue` and
 `sacct` first so a partially submitted campaign is not duplicated.
 
+## Native SimNIBS 4.6 CHARM follow-up
+
+The opt-in `charm460_native_v1` campaign reuses the validated staging,
+receipt, retry and within-version analysis controls above without changing the
+completed 3.2.6/4.0.1 campaign. It runs one implementation only:
+
+- participant: `sub-CC110174`;
+- module: `SimNIBS/4.6.0-foss-2025b`;
+- ten independent segmentation-only CHARM repeats;
+- array: `0-9%10`, 8 CPU, 32G, 08:00:00, at most one retry; and
+- twelve scheduler tasks: one module preflight, ten array elements and one
+  collector.
+
+The source T1w/T2w pair is resolved and hashed through the same source and
+dataset receipts as the original experiment. Staged inputs and all new outputs
+are isolated under:
+
+```text
+/mnt/parscratch/users/cop23bi/segmentation_determinism_charm460_v1
+```
+
+The operator-facing launcher is separate so a legacy `SEGDET_STAGING_ROOT`
+cannot redirect the follow-up into the completed campaign. To choose another
+new root deliberately, set `SEGDET_CHARM460_ROOT`.
+
+On Stanage, the non-submitting gate is:
+
+```bash
+SEGDET460=simnibs_segmentation_determinism/hpc/submit_charm460.sh
+bash "$SEGDET460" scope
+bash "$SEGDET460" preflight
+bash "$SEGDET460" init
+bash "$SEGDET460" status
+```
+
+Only after reviewing those outputs, the operator may submit with:
+
+```bash
+bash "$SEGDET460" run
+```
+
+Progress and terminal analysis remain available without further submission:
+
+```bash
+bash "$SEGDET460" status
+bash "$SEGDET460" analyze
+```
+
+The follow-up collector requires exactly ten version-correct
+`simnibs460_charm` receipts and writes the same six analysis products listed
+below. Its valid inference is within-4.6 repeatability in one participant. It
+does not compare numeric tissue labels across headreco and CHARM taxonomies,
+and it does not establish population-level segmentation repeatability.
+
 ## Safe operator sequence
 
 From `~/Repos/TI_Pipeline/SimNIBS/Scripts` on Stanage:

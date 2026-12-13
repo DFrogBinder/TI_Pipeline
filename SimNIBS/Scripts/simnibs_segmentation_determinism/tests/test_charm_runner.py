@@ -66,6 +66,40 @@ def test_command_is_exact_segmentation_only_invocation(configured_experiment, mo
     assert receipt["module"] == "SimNIBS/4.0.1-foss-2023a"
 
 
+def test_versioned_charm_request_publishes_arm_and_module_without_changing_command(
+    configured_experiment, monkeypatch
+):
+    request = CharmRepeatRequest(
+        config=configured_experiment,
+        inputs=resolve_subject_inputs(configured_experiment),
+        repeat_index=1,
+        charm_bin="/module/bin/charm",
+        arm="simnibs460_charm",
+        software_environment="SimNIBS/4.6.0-foss-2025b",
+    )
+    calls = []
+    monkeypatch.setattr(charm_runner, "run_with_timeout", _successful_fake(calls))
+
+    receipt = run_charm_repeat(request)
+
+    assert receipt["arm"] == "simnibs460_charm"
+    assert receipt["module"] == "SimNIBS/4.6.0-foss-2025b"
+    assert request.repeat_root == (
+        configured_experiment.output_root
+        / "simnibs460_charm/repeat_001"
+    )
+    assert calls[0][0][1:] == [
+        "sub-CC110174",
+        str(request.inputs.t1),
+        str(request.inputs.t2),
+        "--registerT2",
+        "--initatlas",
+        "--segment",
+        "--forceqform",
+    ]
+    assert validate_charm_repeat(request) == receipt
+
+
 def test_ten_requests_keep_subject_constant_and_repeat_roots_unique(configured_experiment):
     requests = [_request(configured_experiment, repeat_index=index) for index in range(1, 11)]
 

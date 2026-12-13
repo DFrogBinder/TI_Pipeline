@@ -10,6 +10,13 @@ from typing import Dict, Optional, Tuple
 from .provenance import ProvenanceError, path_is_within, require_sha256, sha256_file
 
 
+PAIRED_CAMPAIGN = "paired_v1"
+CHARM460_CAMPAIGN = "charm460_native_v1"
+HEADRECO_ARM = "simnibs326_headreco"
+CHARM401_ARM = "simnibs401_charm"
+CHARM460_ARM = "simnibs460_charm"
+
+
 @dataclass(frozen=True)
 class SubjectInputs:
     subject: str
@@ -42,6 +49,8 @@ class ExperimentConfig:
     time_limit: str
     max_concurrent: int
     max_retries: int
+    campaign: str = PAIRED_CAMPAIGN
+    simnibs460_module: str = "SimNIBS/4.6.0-foss-2025b"
 
     @classmethod
     def defaults(cls, repo_scripts_root: Optional[Path] = None) -> "ExperimentConfig":
@@ -73,6 +82,7 @@ class ExperimentConfig:
             Path("/mnt/parscratch/users/cop23bi/simnibs_subject_replacements"),
         )
         return cls(
+            campaign=PAIRED_CAMPAIGN,
             subject="sub-CC110174",
             selection_seed=20261106,
             repeats_per_arm=10,
@@ -95,6 +105,7 @@ class ExperimentConfig:
             simnibs326_module="SimNIBS/3.2.6-foss-2023a",
             matlab_module="MATLAB/2023b",
             simnibs401_module="SimNIBS/4.0.1-foss-2023a",
+            simnibs460_module="SimNIBS/4.6.0-foss-2025b",
             partition="sheffield",
             cpus_per_task=8,
             memory="32G",
@@ -106,6 +117,18 @@ class ExperimentConfig:
     @classmethod
     def from_env(cls) -> "ExperimentConfig":
         config = cls.defaults()
+        campaign = os.environ.get("SEGDET_CAMPAIGN", PAIRED_CAMPAIGN)
+        if campaign == CHARM460_CAMPAIGN:
+            config = replace(
+                config,
+                campaign=campaign,
+                output_root=Path(
+                    "/mnt/parscratch/users/cop23bi/"
+                    "segmentation_determinism_charm460_v1"
+                ),
+            )
+        elif campaign != PAIRED_CAMPAIGN:
+            raise ProvenanceError(f"Unsupported SEGDET_CAMPAIGN: {campaign}")
         if "SEGDET_DATASET_ROOT" in os.environ:
             config = config.with_dataset_root(
                 Path(os.environ["SEGDET_DATASET_ROOT"]).expanduser()
@@ -162,7 +185,12 @@ class ExperimentConfig:
 
     @property
     def extension_root(self) -> Path:
-        return self.dataset_root / "extensions/segmentation_determinism_v1"
+        name = (
+            "segmentation_determinism_charm460_v1"
+            if self.campaign == CHARM460_CAMPAIGN
+            else "segmentation_determinism_v1"
+        )
+        return self.dataset_root / "extensions" / name
 
     @property
     def staged_input_root(self) -> Path:
@@ -170,6 +198,34 @@ class ExperimentConfig:
 
 
 def scope_payload(config: ExperimentConfig) -> Dict[str, object]:
+    if config.campaign == CHARM460_CAMPAIGN:
+        return {
+            "workflow": "simnibs_segmentation_determinism",
+            "campaign": config.campaign,
+            "subject": config.subject,
+            "subjects": 1,
+            "versions": 1,
+            "repeats_per_arm": config.repeats_per_arm,
+            "scientific_segmentation_tasks": config.repeats_per_arm,
+            "scheduler_tasks": config.repeats_per_arm + 2,
+            "surface_tasks": 0,
+            "meshing_tasks": 0,
+            "fem_simulation_tasks": 0,
+            "source_outputs_modified": False,
+            "dataset_root": str(config.dataset_root.resolve(strict=False)),
+            "source_root": str(config.source_root.resolve(strict=False)),
+            "staging_root": str(config.output_root.resolve(strict=False)),
+            "future_extension_root": str(config.extension_root.resolve(strict=False)),
+            "resources": {
+                "partition": config.partition,
+                "cpus_per_task": config.cpus_per_task,
+                "memory": config.memory,
+                "time_limit": config.time_limit,
+                "max_concurrent_per_arm": config.max_concurrent,
+                "max_retries": config.max_retries,
+            },
+            "modules": {"simnibs460": config.simnibs460_module},
+        }
     return {
         "workflow": "simnibs_segmentation_determinism",
         "subject": config.subject,
@@ -200,6 +256,34 @@ def scope_payload(config: ExperimentConfig) -> Dict[str, object]:
             "simnibs401": config.simnibs401_module,
         },
     }
+
+
+def campaign_arms(config: ExperimentConfig) -> Tuple[str, ...]:
+    if config.campaign == CHARM460_CAMPAIGN:
+        return (CHARM460_ARM,)
+    return (HEADRECO_ARM, CHARM401_ARM)
+
+
+def campaign_preflight_files(config: ExperimentConfig) -> Tuple[str, ...]:
+    if config.campaign == CHARM460_CAMPAIGN:
+        return ("simnibs460.json",)
+    return ("simnibs326.json", "simnibs326_cat12_probe.json", "simnibs401.json")
+
+
+def campaign_submission_jobs(config: ExperimentConfig) -> Tuple[str, ...]:
+    if config.campaign == CHARM460_CAMPAIGN:
+        return ("module_preflight_460", "simnibs460_charm_array", "collector")
+    return (
+        "module_preflight_326",
+        "module_preflight_401",
+        "simnibs326_headreco_array",
+        "simnibs401_charm_array",
+        "collector",
+    )
+
+
+def expected_repeat_count(config: ExperimentConfig) -> int:
+    return len(campaign_arms(config)) * config.repeats_per_arm
 
 
 def _resolve_modality(anat: Path, subject: str, modality: str) -> Path:

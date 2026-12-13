@@ -40,6 +40,8 @@ class CharmRepeatRequest:
     charm_bin: str = "charm"
     flags: Tuple[str, ...] = APPROVED_FLAGS
     timeout_seconds: int = 8 * 60 * 60
+    arm: str = "simnibs401_charm"
+    software_environment: str | None = None
 
     def __post_init__(self) -> None:
         if not 1 <= self.repeat_index <= self.config.repeats_per_arm:
@@ -48,12 +50,18 @@ class CharmRepeatRequest:
             raise ValueError("attempt exceeds the bounded retry scope")
         if self.inputs.subject != self.config.subject:
             raise ValueError("request subject differs from the canonical configured subject")
+        if self.arm not in {"simnibs401_charm", "simnibs460_charm"}:
+            raise ValueError(f"unsupported CHARM arm: {self.arm}")
+
+    @property
+    def expected_module(self) -> str:
+        return self.software_environment or self.config.simnibs401_module
 
     @property
     def repeat_root(self) -> Path:
         return (
             self.config.output_root
-            / "simnibs401_charm"
+            / self.arm
             / f"repeat_{self.repeat_index:03d}"
         )
 
@@ -232,7 +240,7 @@ def run_charm_repeat(request: CharmRepeatRequest) -> Dict[str, object]:
     manifest = {
         "schema_version": 1,
         "status": "complete",
-        "arm": "simnibs401_charm",
+        "arm": request.arm,
         "stage": "segment",
         "subject": request.inputs.subject,
         "repeat_index": request.repeat_index,
@@ -245,7 +253,7 @@ def run_charm_repeat(request: CharmRepeatRequest) -> Dict[str, object]:
     shutil.rmtree(work_root)
     receipt = {
         **manifest,
-        "module": request.config.simnibs401_module,
+        "module": request.expected_module,
         "command": request.command,
         "inputs": {
             "t1": {"path": str(request.inputs.t1), "sha256": request.inputs.t1_sha256},
@@ -279,11 +287,11 @@ def validate_charm_repeat(request: CharmRepeatRequest) -> Dict[str, object]:
         raise RepeatRunError(f"Invalid completion receipt: {receipt_path}") from exc
     expected_fields = {
         "status": "complete",
-        "arm": "simnibs401_charm",
+        "arm": request.arm,
         "stage": "segment",
         "subject": request.inputs.subject,
         "repeat_index": request.repeat_index,
-        "module": request.config.simnibs401_module,
+        "module": request.expected_module,
         "surfaces_requested": False,
         "mesh_requested": False,
         "simulation_requested": False,

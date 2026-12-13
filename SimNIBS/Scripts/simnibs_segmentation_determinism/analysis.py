@@ -307,7 +307,7 @@ def compare_niftis(reference: Path, candidate: Path, kind: str) -> NiftiComparis
 def infer_artifact_kind(arm: str, relative_path: str, path: Path) -> str:
     del path
     name = relative_path.replace("\\", "/")
-    if arm == "simnibs401_charm" and name == "tissue_labeling_upsampled.nii.gz":
+    if arm in {"simnibs401_charm", "simnibs460_charm"} and name == "tissue_labeling_upsampled.nii.gz":
         return "discrete"
     if arm == "simnibs326_headreco":
         if "_bin.nii" in name:

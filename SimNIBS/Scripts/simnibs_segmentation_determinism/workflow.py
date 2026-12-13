@@ -32,7 +32,14 @@ from .provenance import (
     write_sha256_sidecar,
 )
 from .settings import (
+    CHARM460_ARM,
+    CHARM460_CAMPAIGN,
+    PAIRED_CAMPAIGN,
     ExperimentConfig,
+    campaign_arms,
+    campaign_preflight_files,
+    campaign_submission_jobs,
+    expected_repeat_count,
     preflight,
     resolve_staged_subject_inputs,
     resolve_subject_inputs,
@@ -45,20 +52,17 @@ class WorkflowError(RuntimeError):
     """Raised when a workflow state transition is unsafe or incomplete."""
 
 
-ARMS = ("simnibs326_headreco", "simnibs401_charm")
-PREFLIGHT_FILES = (
-    "simnibs326.json",
-    "simnibs326_cat12_probe.json",
-    "simnibs401.json",
-)
-
-
 def workflow_preflight(config: ExperimentConfig) -> Dict[str, object]:
     return preflight(config)
 
 
 def _config_payload(config: ExperimentConfig) -> Dict[str, object]:
     payload = asdict(config)
+    if config.campaign == PAIRED_CAMPAIGN:
+        # Preserve the byte-for-byte v1 plan contract used by the completed
+        # paired campaign before the opt-in 4.6 follow-up was added.
+        payload.pop("campaign")
+        payload.pop("simnibs460_module")
     for key in (
         "dataset_root",
         "dataset_manifest_file",
@@ -75,6 +79,33 @@ def _config_payload(config: ExperimentConfig) -> Dict[str, object]:
 def _plan_payload(config: ExperimentConfig, ready: Mapping[str, object]) -> Dict[str, object]:
     canonical = resolve_subject_inputs(config)
     staged = _planned_staged_inputs(config, canonical)
+    if config.campaign == CHARM460_CAMPAIGN:
+        stage_contract = {
+            CHARM460_ARM: list(
+                CharmRepeatRequest(
+                    config=config,
+                    inputs=staged,
+                    repeat_index=1,
+                    arm=CHARM460_ARM,
+                    software_environment=config.simnibs460_module,
+                ).flags
+            ),
+            "surface_tasks": 0,
+            "meshing_tasks": 0,
+            "fem_simulation_tasks": 0,
+        }
+    else:
+        stage_contract = {
+            "simnibs326_headreco": "preparevols --noclean",
+            "simnibs401_charm": list(CharmRepeatRequest(
+                config=config,
+                inputs=staged,
+                repeat_index=1,
+            ).flags),
+            "surface_tasks": 0,
+            "meshing_tasks": 0,
+            "fem_simulation_tasks": 0,
+        }
     return {
         "schema_version": 1,
         "workflow": "simnibs_segmentation_determinism",
@@ -87,17 +118,7 @@ def _plan_payload(config: ExperimentConfig, ready: Mapping[str, object]) -> Dict
             "canonical_inputs": ready["inputs"],
             "staged_inputs": _inputs_payload(staged),
         },
-        "stage_contract": {
-            "simnibs326_headreco": "preparevols --noclean",
-            "simnibs401_charm": list(CharmRepeatRequest(
-                config=config,
-                inputs=staged,
-                repeat_index=1,
-            ).flags),
-            "surface_tasks": 0,
-            "meshing_tasks": 0,
-            "fem_simulation_tasks": 0,
-        },
+        "stage_contract": stage_contract,
     }
 
 
@@ -352,13 +373,25 @@ def _headreco_request(config: ExperimentConfig, repeat_index: int, attempt: int)
     )
 
 
-def _charm_request(config: ExperimentConfig, repeat_index: int, attempt: int):
+def _charm_request(
+    config: ExperimentConfig,
+    repeat_index: int,
+    attempt: int,
+    arm: str | None = None,
+):
+    selected_arm = arm or (
+        CHARM460_ARM if config.campaign == CHARM460_CAMPAIGN else "simnibs401_charm"
+    )
     return CharmRepeatRequest(
         config=config,
         inputs=resolve_staged_subject_inputs(config),
         repeat_index=repeat_index,
         attempt=attempt,
         charm_bin=os.environ.get("CHARM_BIN", "charm"),
+        arm=selected_arm,
+        software_environment=(
+            config.simnibs460_module if selected_arm == CHARM460_ARM else None
+        ),
     )
 
 
@@ -366,7 +399,7 @@ def run_repeat(
     config: ExperimentConfig, *, arm: str, array_index: int, attempt: int = 1
 ) -> Dict[str, object]:
     _ensure_initialized(config)
-    if arm not in ARMS:
+    if arm not in campaign_arms(config):
         raise WorkflowError(f"Unknown arm: {arm}")
     if not 0 <= array_index < config.repeats_per_arm:
         raise WorkflowError(
@@ -375,13 +408,13 @@ def run_repeat(
     repeat_index = array_index + 1
     if arm == "simnibs326_headreco":
         return run_headreco_repeat(_headreco_request(config, repeat_index, attempt))
-    return run_charm_repeat(_charm_request(config, repeat_index, attempt))
+    return run_charm_repeat(_charm_request(config, repeat_index, attempt, arm))
 
 
 def _validate_receipts(config: ExperimentConfig):
     receipts: Dict[Tuple[str, int], Dict[str, object]] = {}
     failures = []
-    for arm in ARMS:
+    for arm in campaign_arms(config):
         for repeat_index in range(1, config.repeats_per_arm + 1):
             try:
                 if arm == "simnibs326_headreco":
@@ -390,7 +423,7 @@ def _validate_receipts(config: ExperimentConfig):
                     )
                 else:
                     receipt = validate_charm_repeat(
-                        _charm_request(config, repeat_index, 1)
+                        _charm_request(config, repeat_index, 1, arm)
                     )
                 receipts[(arm, repeat_index)] = receipt
             except (
@@ -416,7 +449,7 @@ def _validate_workflow_evidence(config: ExperimentConfig) -> Dict[str, object]:
     ready = runtime_preflight(config)
     root = config.output_root / "_pipeline/module_preflight"
     receipts = {}
-    for name in PREFLIGHT_FILES:
+    for name in campaign_preflight_files(config):
         path = root / name
         if not path.is_file():
             raise WorkflowError(f"Required module preflight receipt is missing: {path}")
@@ -431,28 +464,23 @@ def _validate_workflow_evidence(config: ExperimentConfig) -> Dict[str, object]:
                 raise WorkflowError(f"Module preflight input provenance mismatch: {path}")
             if payload.get("modules") != ready["modules"]:
                 raise WorkflowError(f"Module preflight module-version mismatch: {path}")
-    probe = _read_json(root / "simnibs326_cat12_probe.json")
-    required_probe = {
-        "patch_id": "simnibs326-cat12-r2023b-post-init-xml-warning-v2",
-        "spm_jobman_initcfg_tested": True,
-        "post_init_reassertion_tested": True,
-        "mat_report_created": True,
-    }
-    for key, expected in required_probe.items():
-        if probe.get(key) != expected:
-            raise WorkflowError(f"CAT12 module preflight {key} mismatch")
+    if config.campaign == PAIRED_CAMPAIGN:
+        probe = _read_json(root / "simnibs326_cat12_probe.json")
+        required_probe = {
+            "patch_id": "simnibs326-cat12-r2023b-post-init-xml-warning-v2",
+            "spm_jobman_initcfg_tested": True,
+            "post_init_reassertion_tested": True,
+            "mat_report_created": True,
+        }
+        for key, expected in required_probe.items():
+            if probe.get(key) != expected:
+                raise WorkflowError(f"CAT12 module preflight {key} mismatch")
 
     submission_path = config.output_root / "_pipeline/workflow/submission.json"
     if not submission_path.is_file():
         raise WorkflowError(f"Required submission receipt is missing: {submission_path}")
     submission = _read_json(submission_path)
-    required_jobs = {
-        "module_preflight_326",
-        "module_preflight_401",
-        "simnibs326_headreco_array",
-        "simnibs401_charm_array",
-        "collector",
-    }
+    required_jobs = set(campaign_submission_jobs(config))
     jobs = submission.get("jobs")
     if submission.get("status") != "submitted" or not isinstance(jobs, dict):
         raise WorkflowError("Submission receipt is not valid")
@@ -500,7 +528,7 @@ def _validate_terminal(
         if not path.is_file() or sha256_file(path) != expected:
             raise WorkflowError(f"Terminal analysis artifact mismatch: {path}")
     repeat_receipts = payload.get("repeat_receipts")
-    if not isinstance(repeat_receipts, list) or len(repeat_receipts) != 2 * config.repeats_per_arm:
+    if not isinstance(repeat_receipts, list) or len(repeat_receipts) != expected_repeat_count(config):
         raise WorkflowError("Terminal repeat-receipt inventory is incomplete")
     for record in repeat_receipts:
         path = Path(str(record.get("path")))
@@ -510,7 +538,9 @@ def _validate_terminal(
 
 
 def _artifact_maps(config: ExperimentConfig, receipts):
-    arms: Dict[str, Dict[int, Dict[str, Path]]] = {arm: {} for arm in ARMS}
+    arms: Dict[str, Dict[int, Dict[str, Path]]] = {
+        arm: {} for arm in campaign_arms(config)
+    }
     for (arm, repeat_index), receipt in receipts.items():
         repeat_root = config.output_root / arm / f"repeat_{repeat_index:03d}"
         if arm == "simnibs326_headreco":
@@ -642,10 +672,10 @@ def _write_analysis_outputs(
         "",
         f"Subject: `{config.subject}`",
         "",
-        f"Validated repeats: {len(receipts)} / {2 * config.repeats_per_arm}",
+        f"Validated repeats: {len(receipts)} / {expected_repeat_count(config)}",
         "",
     ]
-    for arm in ARMS:
+    for arm in campaign_arms(config):
         result = arm_results[arm]
         report.extend(
             [
@@ -715,7 +745,7 @@ def collect(config: ExperimentConfig) -> Dict[str, object]:
         audit = {
             "schema_version": 1,
             "status": "incomplete",
-            "expected_repeats": 2 * config.repeats_per_arm,
+            "expected_repeats": expected_repeat_count(config),
             "validated_repeats": 0,
             "failures": [{"arm": "workflow_provenance", "error": str(exc)}],
             "retried_repeats": [],
@@ -729,7 +759,7 @@ def collect(config: ExperimentConfig) -> Dict[str, object]:
         workflow_evidence = _validate_workflow_evidence(config)
     except (WorkflowError, ProvenanceError, OSError, ValueError, KeyError, TypeError) as exc:
         failures.append({"arm": "workflow_evidence", "error": str(exc)})
-    expected = 2 * config.repeats_per_arm
+    expected = expected_repeat_count(config)
     analysis_root = config.output_root / "analysis"
     analysis_root.mkdir(parents=True, exist_ok=True)
     retried = [
@@ -755,8 +785,10 @@ def collect(config: ExperimentConfig) -> Dict[str, object]:
     try:
         from .analysis import analyze_arm
 
-        arm_results = {arm: analyze_arm(arm, artifacts[arm]) for arm in ARMS}
-        for arm in ARMS:
+        arm_results = {
+            arm: analyze_arm(arm, artifacts[arm]) for arm in campaign_arms(config)
+        }
+        for arm in campaign_arms(config):
             arm_results[arm]["operational_deterministic"] = all(
                 int(receipt.get("attempt", 1)) == 1
                 for (receipt_arm, _), receipt in receipts.items()
@@ -833,7 +865,7 @@ def status(config: ExperimentConfig) -> Dict[str, object]:
             terminal_payload = _validate_terminal(config, terminal, current_evidence)
         except (WorkflowError, ProvenanceError, OSError, ValueError, KeyError, TypeError) as exc:
             failures.append({"arm": "workflow_evidence", "error": str(exc)})
-        if failures or len(current_receipts) != 2 * config.repeats_per_arm:
+        if failures or len(current_receipts) != expected_repeat_count(config):
             return {
                 "status": "error",
                 "state": "stale_complete",
@@ -849,7 +881,7 @@ def status(config: ExperimentConfig) -> Dict[str, object]:
         }
     receipts = sum(
         1
-        for arm in ARMS
+        for arm in campaign_arms(config)
         for path in (config.output_root / arm).glob("repeat_*/complete.json")
         if path.is_file()
     )
@@ -857,5 +889,5 @@ def status(config: ExperimentConfig) -> Dict[str, object]:
         "status": "ok",
         "state": "prepared" if receipts == 0 else "in_progress",
         "validated_repeats": receipts,
-        "expected_repeats": 2 * config.repeats_per_arm,
+        "expected_repeats": expected_repeat_count(config),
     }

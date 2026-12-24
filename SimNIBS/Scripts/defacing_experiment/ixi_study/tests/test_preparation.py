@@ -1,0 +1,223 @@
+import numpy as np
+import nibabel as nib
+import pytest
+
+from defacing_experiment.ixi_study import preparation as prep
+from defacing_experiment.ixi_study.study import METHODS, Study, file_hash
+from defacing_experiment.ixi_study.records import produce, checked
+
+
+def image(data, affine=np.eye(4)):
+    return nib.Nifti1Image(np.asarray(data, dtype="f4"), affine)
+
+
+def test_rigid_direction_and_expanded_grid():
+    a = np.zeros((12, 14, 16))
+    a[2:8, 1:11, 3:9] = 2
+    t1 = image(a)
+    t2 = image(np.roll(a, 2, axis=1))
+    t1_to_t2 = np.eye(4)
+    t1_to_t2[1, 3] = 2
+    straight_to_t1 = np.array(
+        [[0, -1, 0, 9], [1, 0, 0, 3], [0, 0, 1, -6], [0, 0, 0, 1]]
+    )
+    ref = image(np.ones((6, 6, 6)))
+    for to_t1 in (np.eye(4), straight_to_t1):
+        grid = prep.covering_grid(ref, [(t1, to_t1), (t2, t1_to_t2 @ to_t1)])
+        y = prep.resample(t1, grid, to_t1)
+        z = prep.resample(t2, grid, t1_to_t2 @ to_t1)
+        np.testing.assert_array_equal(y, z)
+        assert np.count_nonzero(y) == np.count_nonzero(a)
+        assert nib.aff2axcodes(grid[1]) == ("R", "A", "S")
+        assert not prep.cropped(t1, grid, to_t1)
+        assert prep.cropped(t1, (ref.shape, ref.affine), to_t1)
+    with pytest.raises(ValueError, match="rigid"):
+        prep.rigid(np.diag([1, 2, 1, 1]))
+
+
+def test_transfer_and_ambiguity():
+    a = np.ones((9, 9, 9))
+    b = a * 42
+    a[1, 1, 1] = 0
+    out = a.copy()
+    out[:3] = 0
+    mask, ambiguous = prep.removal(a, out)
+    assert ambiguous[1, 1, 1]
+    assert np.array_equal(a * (1 - mask), out)
+    assert (b * (1 - mask))[0, 1, 1] == 0
+    out[5] = 3
+    with pytest.raises(ValueError, match="reproduce"):
+        prep.removal(a, out)
+    keep = np.ones_like(a)
+    keep[:2] = 0
+    keep[2] = 0.25
+    mask, ambiguous = prep.removal(a, a * keep, keep)
+    np.testing.assert_array_equal(1 - mask, keep)
+    assert not ambiguous.any()
+
+
+@pytest.mark.parametrize("method", METHODS[1:])
+def test_defacer_contract(method, tmp_path, monkeypatch):
+    a = np.ones((9, 10, 11), "f4")
+    b = a * 2
+    brain = a.copy()
+    brain[:4] = 0
+    for name, data in [("t1", a), ("t2", b), ("brain", brain)]:
+        nib.save(image(data), tmp_path / f"{name}.nii.gz")
+    study = Study(tmp_path)
+    monkeypatch.setattr(Study, "path", lambda self, key: tmp_path / key)
+    calls = []
+
+    def fake(cmd, cwd):
+        calls.append(cmd)
+        keep = a.copy()
+        keep[:2] = 0
+        nib.save(image(a * keep), cwd / "tool.nii.gz")
+        if method in ("PyDeface", "FSL-Deface"):
+            nib.save(image(keep), cwd / "keep.nii.gz")
+
+    monkeypatch.setattr(prep, "run", fake)
+    dest = tmp_path / method
+    prep.deface(study, method, tmp_path, dest)
+    assert len(calls) == 1
+    assert (dest / "tool.nii.gz").exists()
+    assert np.array_equal(
+        nib.load(dest / "t2.nii.gz").get_fdata(),
+        b * (1 - nib.load(dest / "removal.nii.gz").get_fdata()),
+    )
+    assert not nib.load(dest / "t2.nii.gz").get_fdata()[:2].any()
+    assert (dest / "qc.json").exists()
+
+
+def test_attempts_preserve_failure_and_reject_corruption(tmp_path):
+    source = tmp_path / "input"
+    source.write_text("data")
+    root = tmp_path / "task"
+
+    def fail(directory):
+        (directory / "partial").write_text("interrupted")
+        raise RuntimeError("interrupted")
+
+    with pytest.raises(RuntimeError, match="interrupted"):
+        produce(root, {"input": file_hash(source)}, fail)
+
+    def finish(directory):
+        (directory / "file").write_text("complete")
+        return {"result": "file"}
+
+    receipt = produce(root, {"input": file_hash(source)}, finish)
+    assert (root / "attempts/attempt_001/partial").exists()
+    assert produce(root, {"input": file_hash(source)}, fail) == receipt
+    assert receipt["attempt"] == 2
+    with pytest.raises(ValueError, match="inputs"):
+        produce(root, {"input": "changed"}, finish)
+    (root / "attempts/attempt_002/file").write_text("bad")
+    with pytest.raises(ValueError, match="Checksum"):
+        checked(root)
+
+
+def test_prepare_subject_reuses_transforms(tmp_path, monkeypatch):
+    subject = "IXI100"
+    t1 = np.zeros((12, 12, 12), dtype=np.float32)
+    t1[2:10, 2:10, 2:10] = 1
+    t2 = np.roll(t1, 1, axis=0)
+    for name, data in [("t1", t1), ("t2", t2), ("ref", t1)]:
+        nib.save(image(data), tmp_path / (name + ".nii.gz"))
+    monkeypatch.setattr(Study, "path", lambda self, key: tmp_path / "ref.nii.gz")
+    calls = []
+
+    def register(directory, fixed, moving, name):
+        calls.append(name)
+        matrix = np.eye(4)
+        matrix[0, 3] = 1 if name == "aligned_t2" else -2
+        return matrix
+
+    monkeypatch.setattr(prep, "register", register)
+    monkeypatch.setattr(prep, "make_atlas", lambda *args: calls.append("atlas"))
+    monkeypatch.setattr(prep, "overlay", lambda *args, **kw: None)
+
+    def run(cmd, cwd):
+        calls.append(cmd[0])
+        nib.save(image(t1), cwd / "bet_mask.nii.gz")
+
+    monkeypatch.setattr(prep, "run", run)
+    monkeypatch.setattr(
+        prep, "deface", lambda study, method, src, dest: calls.append(method)
+    )
+    prep.prepare_subject(
+        Study(tmp_path),
+        subject,
+        (tmp_path / "t1.nii.gz", tmp_path / "t2.nii.gz"),
+        tmp_path,
+    )
+    assert (
+        calls == ["aligned_t2", "aligned_head", "atlas", "bet"] + list(METHODS[1:]) * 2
+    )
+    for pos in ("original", "straightened"):
+        brain, a, b = [
+            nib.load(tmp_path / pos / "intact" / f"{name}.nii.gz").get_fdata()
+            for name in ("brain", "t1", "t2")
+        ]
+        np.testing.assert_array_equal(a, b)
+        np.testing.assert_array_equal(a, brain)
+        np.testing.assert_allclose(
+            np.loadtxt(tmp_path / pos / "to_original.txt")
+            @ np.loadtxt(tmp_path / pos / "from_original.txt"),
+            np.eye(4),
+        )
+
+
+def test_oblique_nifti_header_agrees_with_charm(tmp_path):
+    from scipy.spatial.transform import Rotation
+
+    affine = np.eye(4)
+    affine[:3, :3] = Rotation.from_euler("xyz", [0.7, 0.3, 0.04]).as_matrix()
+    affine[:3, 3] = [-90, -110, -120]
+    prep.save(tmp_path / "test.nii.gz", np.ones((8, 8, 8), "f4"), affine)
+    img = nib.load(tmp_path / "test.nii.gz")
+    np.testing.assert_allclose(img.get_qform(), img.get_sform(), rtol=1e-5, atol=1e-6)
+
+
+def test_failed_preparation_blocks_review_and_checks_transferred_files(
+    tmp_path, monkeypatch
+):
+    import csv
+    from defacing_experiment.ixi_study.study import code_hashes
+
+    study = Study(tmp_path)
+    subjects = [f"IXI{i:03}" for i in range(100, 120)]
+    (tmp_path / "study.json").write_text("{}")
+    report = {
+        "ready": True,
+        "settings_sha256": file_hash(tmp_path / "study.json"),
+        "versions": {},
+        "runtime": {"simnibs": "4.6.0"},
+        "code": code_hashes(),
+        "inputs": {},
+        "executables": {},
+    }
+    monkeypatch.setattr(prep, "runtime", lambda: report["runtime"])
+    monkeypatch.setattr(prep, "preflight", lambda *a: report)
+    monkeypatch.setattr(prep, "cohort", lambda *a: {s: () for s in subjects})
+    monkeypatch.setattr(Study, "path", lambda *a: tmp_path)
+
+    def make(study, subject, pair, out):
+        (out / "scan").write_text(subject)
+        return {"subject": subject}
+
+    monkeypatch.setattr(prep, "prepare_subject", make)
+    prep.prepare(study)
+    with pytest.raises(ValueError, match="pending"):
+        prep.prepared(study)
+    review = tmp_path / "review.csv"
+    with review.open() as stream:
+        rows = list(csv.DictReader(stream))
+    with review.open("w") as stream:
+        writer = csv.DictWriter(stream, fieldnames=rows[0].keys())
+        writer.writeheader()
+        for row in rows:
+            writer.writerow(dict(row, reviewer="Synthetic", decision="approved"))
+    assert prep.prepared(study, verify_all=True)["subjects"] == subjects
+    (tmp_path / "preparation/IXI100/attempts/attempt_001/scan").write_text("corrupted")
+    with pytest.raises(ValueError, match="Checksum"):
+        prep.prepared(study, verify_all=True)

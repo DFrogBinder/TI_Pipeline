@@ -1,0 +1,11 @@
+{
+    "cohort": "cohort.csv",
+    "reference": "reference/full_head.nii.gz",
+    "license": "freesurfer/license.txt",
+    "brain_gca": "mri_deface/talairach_mixed_with_skull.gca",
+    "face_gca": "mri_deface/face.gca",
+    "atlas_threads": 8,
+    "local_min_gib": 200,
+    "stanage_min_gib": 8192,
+    "primary": "target_p95_v_m"
+}

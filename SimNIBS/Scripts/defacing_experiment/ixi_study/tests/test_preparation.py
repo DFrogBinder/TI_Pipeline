@@ -85,12 +85,20 @@ def test_transfer_and_ambiguity():
 def test_defacer_contract(method, tmp_path, monkeypatch):
     a = np.ones((9, 10, 11), "f4")
     b = a * 2
+    affine = np.eye(4)
     if method == "AFNI":
         a[0, 0, 0] = 0
+        # IXI276 has an oblique T1w and an axis-aligned AFNI face header.
+        angle = np.deg2rad(1.66)
+        affine[:2, :2] = [
+            [np.cos(angle), -np.sin(angle)],
+            [np.sin(angle), np.cos(angle)],
+        ]
+        affine[:3, 3] = [-120, -105, -144]
     brain = a.copy()
     brain[:4] = 0
     for name, data in [("t1", a), ("t2", b), ("brain", brain)]:
-        nib.save(image(data), tmp_path / f"{name}.nii.gz")
+        nib.save(image(data, affine), tmp_path / f"{name}.nii.gz")
     study = Study(tmp_path)
     monkeypatch.setattr(Study, "path", lambda self, key: tmp_path / key)
     calls = []
@@ -100,15 +108,17 @@ def test_defacer_contract(method, tmp_path, monkeypatch):
         keep = a.copy()
         keep[:2] = 0
         filename = "tool.deface.nii.gz" if method == "AFNI" else "tool.nii.gz"
-        nib.save(image(a * keep), cwd / filename)
+        nib.save(image(a * keep, affine), cwd / filename)
         if method in ("PyDeface", "FSL-Deface"):
             nib.save(image(keep), cwd / "keep.nii.gz")
         elif method == "AFNI":
             # AFNI reports the face region separately and can discard isolated signal.
-            nib.save(image(1 - keep), cwd / "tool.face.nii.gz")
+            face_affine = np.eye(4)
+            face_affine[:3, 3] = affine[:3, 3]
+            nib.save(image(1 - keep, face_affine), cwd / "tool.face.nii.gz")
             output = a * keep
             output[3, 0, 0] = 0
-            nib.save(image(output), cwd / filename)
+            nib.save(image(output, affine), cwd / filename)
 
     monkeypatch.setattr(prep, "run", fake)
     dest = tmp_path / method
@@ -122,9 +132,33 @@ def test_defacer_contract(method, tmp_path, monkeypatch):
     assert not nib.load(dest / "t2.nii.gz").get_fdata()[:2].any()
     assert (dest / "qc.json").exists()
     if method == "AFNI":
+        assert prep.read_json(dest / "qc.json")["afni_face_grid"] == "axis_aligned"
+        for name in ("t1", "t2", "removal", "ambiguous"):
+            np.testing.assert_allclose(
+                nib.load(dest / f"{name}.nii.gz").affine, affine, atol=1e-6
+            )
         assert nib.load(dest / "t2.nii.gz").get_fdata()[3, 0, 0] == 0
         assert nib.load(dest / "ambiguous.nii.gz").get_fdata()[0, 0, 0] == 0
         assert nib.load(dest / "ambiguous.nii.gz").get_fdata()[3, 0, 0] == 1
+
+
+@pytest.mark.parametrize("change", ["shift", "flip", "spacing", "shape"])
+def test_afni_face_rejects_mismatched_lattice(change):
+    affine = np.eye(4)
+    affine[:2, :2] = [[0.8, -0.6], [0.6, 0.8]]
+    t1 = image(np.ones((9, 10, 11)), affine)
+    face = np.eye(4)
+    shape = t1.shape
+    if change == "shift":
+        face[0, 3] = 1
+    elif change == "flip":
+        face[1, 1] = -1
+    elif change == "spacing":
+        face[2, 2] = 2
+    else:
+        shape = (9, 11, 10)
+    with pytest.raises(ValueError, match="AFNI face grid"):
+        prep.afni_face(image(np.ones(shape), face), t1)
 
 
 def test_attempts_preserve_failure_and_reject_corruption(tmp_path):

@@ -136,7 +136,25 @@ def same_grid(image, reference):
     return np.asarray(image.dataobj, dtype=np.float32)
 
 
-def removal(original, output, keep=None):
+def afni_face(image, t1):
+    """Read the face shell on the voxel lattice used by afni_refacer2."""
+    if np.allclose(image.affine, t1.affine, atol=1e-4):
+        return same_grid(image, t1), "t1"
+
+    # 3dAllineate uses the input as master but can omit its oblique rotation
+    # in the shell header. 3dcalc applies the shell by index to the original.
+    aligned = t1.affine.copy()
+    aligned[:3, :3] = np.diag(nib.affines.voxel_sizes(t1.affine))
+    if (
+        image.shape != t1.shape
+        or nib.aff2axcodes(t1.affine) != ("R", "A", "S")
+        or not np.allclose(image.affine, aligned, atol=1e-4, rtol=0)
+    ):
+        raise ValueError("Invalid AFNI face grid")
+    return np.asarray(image.dataobj, dtype=np.float32), "axis_aligned"
+
+
+def removal(original, output, keep=None, *, exact=False):
     if original.shape != output.shape or not np.isfinite(output).all():
         raise ValueError("Invalid defaced image")
     if keep is None:
@@ -155,7 +173,13 @@ def removal(original, output, keep=None):
         mask = 1 - keep.astype(np.float64)
         ambiguous = np.zeros(original.shape, dtype=bool)
     retention = keep if keep is not None else 1 - mask
-    if not np.allclose(original * retention, output, atol=1e-5, rtol=1e-5):
+    expected = original * retention
+    matches = (
+        np.array_equal(expected, output)
+        if exact
+        else np.allclose(expected, output, atol=1e-5, rtol=1e-5)
+    )
+    if not matches:
         raise ValueError("Removal mask does not reproduce the tool output")
     if not np.any((mask > 0) & (original != 0)) or not np.any(output):
         raise ValueError("Empty removal or empty defaced image")
@@ -236,14 +260,15 @@ def deface(study, method, source, dest):
         else None
     )
     face_path = dest / "tool.face.nii.gz"
+    face_grid = None
     if method == "AFNI" and face_path.exists():
-        face = same_grid(nib.load(face_path), t1)
+        face, face_grid = afni_face(nib.load(face_path), t1)
         if not np.isfinite(face).all() or not np.any(face):
             raise ValueError("Invalid AFNI face volume")
         # AFNI's -isola can also remove isolated voxels outside the face.
         ambiguous = (face == 0) & (original != 0) & (output == 0)
         keep = ((face == 0) & ~ambiguous).astype(np.float32)
-        mask, _ = removal(original, output, keep)
+        mask, _ = removal(original, output, keep, exact=True)
     else:
         mask, ambiguous = removal(original, output, keep)
     if keep is None:
@@ -261,6 +286,7 @@ def deface(study, method, source, dest):
         {
             "command": cmd,
             "method": method,
+            "afni_face_grid": face_grid,
             "inferred": keep is None,
             "removed_voxels": int(np.count_nonzero(mask)),
             "ambiguous_voxels": int(ambiguous.sum()),

@@ -1,7 +1,6 @@
 """Native-volume field summaries and participant-paired comparisons."""
 
 from collections import defaultdict
-import csv
 from pathlib import Path
 
 import nibabel as nib
@@ -23,7 +22,6 @@ from .study import (
     REPEATS,
     Task,
     montages,
-    read_json,
     tasks,
 )
 
@@ -272,10 +270,36 @@ def position_qc(study, manifest, subject, transforms):
     return scalp, tissues, masks
 
 
-def field_rows(study, manifest, subject, transforms):
+def placed_electrodes(task, centres, transform, baseline):
+    """Compare like electrodes at the same target, position and repeat."""
+    for name, point in centres.items():
+        xyz = nib.affines.apply_affine(transform, point)
+        key = (task.target, task.position, task.repeat, name)
+        if task.method == "intact":
+            baseline[key] = xyz
+        delta = xyz - baseline[key]
+        yield dict(
+            subject=task.subject,
+            position=task.position,
+            method=task.method,
+            repeat=task.repeat,
+            target=task.target,
+            electrode=name,
+            x_mm=xyz[0],
+            y_mm=xyz[1],
+            z_mm=xyz[2],
+            dx_mm=delta[0],
+            dy_mm=delta[1],
+            dz_mm=delta[2],
+            displacement_mm=np.linalg.norm(delta),
+        )
+
+
+def field_rows(study, manifest, subject, transforms, placements):
     atlas_path = prepared_file(study, manifest, subject, "atlas.nii.gz")
     atlas = nib.load(atlas_path)
     atlas = nib.Nifti1Image(np.asarray(atlas.dataobj), atlas.affine)
+    baseline = {}
     for position in POSITIONS:
         for method in METHODS:
             for repeat in range(1, REPEATS + 1):
@@ -288,6 +312,14 @@ def field_rows(study, manifest, subject, transforms):
                     field = load_native_element_field(path, "TImax")
                     if field.geometry_sha256 != meta["geometry_sha256"]:
                         raise ValueError(f"Changed native field geometry {task.key}")
+                    placements.extend(
+                        placed_electrodes(
+                            task,
+                            meta["electrode_centres_mm"],
+                            transforms[position],
+                            baseline,
+                        )
+                    )
                     yield dict(
                         subject=subject,
                         position=position,
@@ -303,90 +335,18 @@ def field_rows(study, manifest, subject, transforms):
                     )
 
 
-def failures(study, manifest):
-    rows = []
-    for stage, units in tasks(manifest["subjects"]).items():
-        for t in units:
-            root = study.output(stage, t)
-            completed = None
-            if not (root / "complete.json").exists():
-                rows.append(
-                    [
-                        t.subject,
-                        t.position,
-                        t.method,
-                        stage,
-                        t.repeat,
-                        t.target,
-                        "",
-                        "missing",
-                    ]
-                )
-            else:
-                try:
-                    completed = result(study, manifest, stage, t, verify_outputs=False)[
-                        "attempt"
-                    ]
-                except (KeyError, ValueError, OSError, TypeError) as exc:
-                    rows.append(
-                        [
-                            t.subject,
-                            t.position,
-                            t.method,
-                            stage,
-                            t.repeat,
-                            t.target,
-                            "",
-                            str(exc),
-                        ]
-                    )
-            for attempt in sorted((root / "attempts").glob("attempt_*")):
-                if (attempt / "failure.json").exists():
-                    error = read_json(attempt / "failure.json")["error"]
-                elif completed != int(attempt.name[8:]):
-                    error = "interrupted"
-                else:
-                    continue
-                rows.append(
-                    [
-                        t.subject,
-                        t.position,
-                        t.method,
-                        stage,
-                        t.repeat,
-                        t.target,
-                        attempt.name,
-                        error,
-                    ]
-                )
-    with (study.root / "failures.csv").open("w", newline="") as stream:
-        writer = csv.writer(stream)
-        writer.writerow(
-            [
-                "subject",
-                "position",
-                "method",
-                "stage",
-                "repeat",
-                "target",
-                "attempt",
-                "error",
-            ]
-        )
-        writer.writerows(rows)
-    return len(rows)
-
-
 def analyse(study):
+    validated = validate(study)
     manifest = prepared(study)
-    try:
-        validated = validate(study)
-    finally:
-        count = failures(study, manifest)
+    if (manifest["sha256"], manifest["review_sha256"]) != (
+        validated["prepared_sha256"],
+        validated["review_sha256"],
+    ):
+        raise ValueError("Preparation changed after validation")
     root = study.root / "analysis"
 
     def compute(directory):
-        fields, scalp, tissues, masks = [], [], [], []
+        fields, placements, scalp, tissues, masks = [], [], [], [], []
         for subject in manifest["subjects"]:
             transforms = {
                 p: rigid(
@@ -396,7 +356,7 @@ def analyse(study):
                 )
                 for p in POSITIONS
             }
-            fields.extend(field_rows(study, manifest, subject, transforms))
+            fields.extend(field_rows(study, manifest, subject, transforms, placements))
             e, t, m = position_qc(study, manifest, subject, transforms)
             scalp.extend(e)
             tissues.extend(t)
@@ -410,6 +370,7 @@ def analyse(study):
             ("individual_changes", changes),
             ("group_comparisons", summary),
             ("electrodes", scalp),
+            ("placed_electrodes", placements),
             ("tissues", tissues),
             ("mask_overlap", masks),
         ):
@@ -423,6 +384,6 @@ def analyse(study):
     record = produce(root, validated, compute)
     return {
         **record["metadata"],
-        "failures": count,
+        "failures": validated["failures"],
         "results": str(root / "attempts" / f"attempt_{record['attempt']:03d}"),
     }

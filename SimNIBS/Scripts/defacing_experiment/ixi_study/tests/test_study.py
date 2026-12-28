@@ -96,6 +96,28 @@ def test_cohort_checks_pair_identity(tmp_path):
     path.write_text(path.read_text().replace("IXI100_T1w", "IXI101_T1w"))
     with pytest.raises(ValueError, match="duplicate"):
         cohort(path)
+    path.write_text(path.read_text().replace("IXI100_T2w.nii.gz", ""))
+    with pytest.raises(ValueError, match="one T1w and T2w"):
+        cohort(path)
+
+
+def test_missing_tool_template_blocks_preflight_resources(tmp_path, monkeypatch):
+    from defacing_experiment.ixi_study import study as module
+
+    monkeypatch.setenv("FSLDIR", str(tmp_path))
+    monkeypatch.setattr(module.shutil, "which", lambda tool: str(tmp_path / tool))
+    monkeypatch.setattr(module, "python_entry_point", lambda tool: ["python"])
+    monkeypatch.setattr(
+        module.subprocess, "check_output", lambda *a, **kw: "one\ntwo\n"
+    )
+    for name in (*module.FSL_RESOURCES, *module.AFNI_RESOURCES):
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(name)
+    missing = tmp_path / module.AFNI_RESOURCES[-1]
+    missing.unlink()
+    with pytest.raises(ValueError, match=missing.name):
+        module.tool_resources()
 
 
 def test_full_synthetic_local_preflight(tmp_path, monkeypatch):
@@ -125,11 +147,25 @@ def test_full_synthetic_local_preflight(tmp_path, monkeypatch):
     monkeypatch.setattr(module.shutil, "which", lambda tool: str(tmp_path / "license"))
     monkeypatch.setattr(module, "runtime", lambda: {"simnibs": "4.6.0"})
     monkeypatch.setattr(module, "tool_versions", lambda: {"synthetic": "1"})
+    monkeypatch.setattr(module, "tool_resources", lambda: {"template": "synthetic"})
     report = preflight(Study(tmp_path))
     assert report["ready"]
     assert len(report["inputs"]) == 45
     assert "utils/targets.csv" in report["code"]
     assert report["montages"]["left_m1"]["pair2"]["anode"] == "C3"
+    assert report["resources"] == {"template": "synthetic"}
     config["local_min_gib"] = 10**9
     (tmp_path / "study.json").write_text(json.dumps(config))
     assert not preflight(Study(tmp_path))["ready"]
+    monkeypatch.setattr(
+        module.shutil, "disk_usage", lambda _: type("Usage", (), {"free": 25 * 2**30})()
+    )
+    report = preflight(Study(tmp_path), deface_only=True)
+    assert report["ready"]
+    assert report["minimum_free_gib"] == 24
+    assert report["scope"]["defaced_pairs"] == 200
+    assert "recon-all" not in report["executables"]
+    monkeypatch.setattr(
+        module.shutil, "disk_usage", lambda _: type("Usage", (), {"free": 23 * 2**30})()
+    )
+    assert not preflight(Study(tmp_path), deface_only=True)["ready"]

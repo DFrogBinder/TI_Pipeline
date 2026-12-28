@@ -1,7 +1,9 @@
 """IXI task graph, native SimNIBS execution and campaign validation."""
 
+import csv
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
+import logging
 import os
 from pathlib import Path
 import subprocess
@@ -14,7 +16,10 @@ from CamCan_Experiment.charm_segmentation_batch.mesh_collected_segmentations imp
     write_json_atomic,
 )
 from ti_current_repair.repeatability_v2.execution import run_existing_head_task
-from ti_current_repair.repeatability_v2.mesh_io import load_native_element_field
+from ti_current_repair.repeatability_v2.mesh_io import (
+    load_native_element_field,
+    load_tagged_surface,
+)
 from ti_current_repair.repeatability_v2.simnibs_adapter import SimNIBS46RemeshAdapter
 from ti_current_repair.repeatability_v2.production_controller import (
     read_submission_receipt,
@@ -30,6 +35,7 @@ from .study import (
     digest,
     file_hash,
     montages,
+    read_json,
     tasks,
     verify,
 )
@@ -38,6 +44,13 @@ LABEL = "m2m_head/label_prep/tissue_labeling_upsampled.nii.gz"
 CAP = "m2m_head/eeg_positions/EEG10-10_UI_Jurak_2007.csv"
 SETTINGS = "m2m_head/settings.ini"
 TEMPORARY = "m2m_head/head.msh"
+NATIVE_FILES = {
+    "pair1_geometry.msh",
+    "pair2_geometry.msh",
+    "pair1_field.msh",
+    "pair2_field.msh",
+    "TI.msh",
+}
 REGISTRATIONS = (
     "m2m_head/toMNI/Conform2MNI_nonl.nii.gz",
     "m2m_head/toMNI/MNI2Conform_nonl.nii.gz",
@@ -171,12 +184,21 @@ def result(study, manifest, stage, task, *, verify_outputs=True):
                 or meta["mesh_sha256"] != record["outputs"]["head.msh"]
             ):
                 raise ValueError(f"Wrong source label or mesh for {task.key}")
-        elif (
-            meta["source_mesh_sha256"] != upstream["outputs"]["head.msh"]
-            or meta["target"] != task.target
-            or meta["ti_sha256"] != record["outputs"][meta["ti"]]
-        ):
-            raise ValueError(f"Wrong mesh, target or TI field for {task.key}")
+        else:
+            ti = Path(meta["ti"])
+            required = {str(ti.parent / name) for name in NATIVE_FILES}
+            if ti.name != "TI.msh" or not required.issubset(record["outputs"]):
+                raise ValueError(f"Incomplete native simulation for {task.key}")
+            if (
+                meta["source_mesh_sha256"] != upstream["outputs"]["head.msh"]
+                or meta["target"] != task.target
+                or meta["ti_sha256"] != record["outputs"][meta["ti"]]
+            ):
+                raise ValueError(f"Wrong mesh, target or TI field for {task.key}")
+            check_conductivities(manifest, meta["conductivity_by_tag"])
+            centres = np.asarray(list(meta["electrode_centres_mm"].values()))
+            if centres.shape != (4, 3) or not np.isfinite(centres).all():
+                raise ValueError(f"Invalid electrode centres for {task.key}")
     return record
 
 
@@ -215,6 +237,53 @@ def build_mesh(study, manifest, task, index, out):
     return {"label_sha256": expected, "mesh_sha256": payload["mesh_sha256"]}
 
 
+def check_conductivities(manifest, cond):
+    expected = manifest["runtime"]["conductivity"]
+    if not {"1", "2", "3", "4", "5"}.issubset(cond) or any(
+        expected.get(k) != v for k, v in cond.items() if int(k) < 100
+    ):
+        raise ValueError("Tissue conductivity mismatch")
+
+
+def electrode_centres(run):
+    """Measure the area-weighted centre of each current-injection surface in mm."""
+    from simnibs import mesh_io
+
+    centres = {}
+    for pair, path in run["component_geometry_paths"].items():
+        mesh = mesh_io.read_msh(path)
+        names = run["electrode_names"][pair]
+        tags = run["electrode_surface_tags"][pair]
+        for name, tag in zip(names, tags, strict=True):
+            nodes, triangles = load_tagged_surface(
+                Path(path), tag, mesh_reader=lambda _: mesh
+            )
+            vertices = nodes[triangles]
+            edges = vertices[:, 1:] - vertices[:, :1]
+            weights = np.linalg.norm(np.cross(edges[:, 0], edges[:, 1]), axis=1)
+            if not np.isfinite(weights).all() or weights.sum() <= 0:
+                raise ValueError(f"Invalid stimulation surface for {name}")
+            centres[name] = np.average(
+                vertices.mean(axis=1), weights=weights, axis=0
+            ).tolist()
+    if len(centres) != 4:
+        raise ValueError("Expected four distinct stimulation surfaces")
+    return centres
+
+
+def solve_with_log(out, **kwargs):
+    logger = logging.getLogger("simnibs")
+    handler = logging.FileHandler(out / "solver.log")
+    handler.setLevel(logging.INFO)
+    handler.setFormatter(logging.Formatter("%(levelname)s %(message)s"))
+    logger.addHandler(handler)
+    try:
+        return run_existing_head_task(**kwargs)
+    finally:
+        logger.removeHandler(handler)
+        handler.close()
+
+
 def simulate(study, manifest, task, out):
     head = replace(task, repeat=0, target="")
     mesh_task = replace(task, target="")
@@ -236,7 +305,8 @@ def simulate(study, manifest, task, out):
         eeg_cap_path=cap,
         n_workers=int(os.environ.get("SLURM_CPUS_PER_TASK", "8")),
     )
-    run = run_existing_head_task(
+    run = solve_with_log(
+        out,
         task=task,
         head_mesh=mesh,
         expected_mesh_sha256=mesh_hash,
@@ -256,9 +326,7 @@ def simulate(study, manifest, task, out):
     for item in run["outputs"]:
         verify(Path(item["path"]), item["sha256"])
     cond = run["conductivity_by_tag"]
-    expected = manifest["runtime"]["conductivity"]
-    if any(expected.get(k) != v for k, v in cond.items() if int(k) < 100):
-        raise ValueError("Tissue conductivity mismatch")
+    check_conductivities(manifest, cond)
     for key, pair in (("1", stim.pair1), ("2", stim.pair2)):
         if run["electrode_names"][key] != [pair.anode, pair.cathode] or run[
             "currents_a"
@@ -280,6 +348,7 @@ def simulate(study, manifest, task, out):
         "ti_sha256": file_hash(ti),
         "geometry_sha256": field.geometry_sha256,
         "conductivity_by_tag": cond,
+        "electrode_centres_mm": electrode_centres(run),
     }
 
 
@@ -306,7 +375,7 @@ def run_task(study, name, index):
         return simulate(study, manifest, task, out)
 
     produce(root, inputs, execute)
-    return result(study, manifest, stage, task)["metadata"]
+    return result(study, manifest, stage, task, verify_outputs=False)["metadata"]
 
 
 def inspect_results(study, manifest, *, verify_outputs, batch=None):
@@ -352,9 +421,16 @@ def status(study, *, verify_outputs=True):
         report["jobs"] = {
             key: row.job_id for key, row in read_submission_receipt(receipt).items()
         }
-    report["validation_record"] = (
-        report["complete"] and (study.root / "validated.json").exists()
-    )
+    validation = study.root / "validated.json"
+    report["validation_record"] = False
+    if report["complete"] and verify_outputs and validation.exists():
+        evidence = read_json(validation)
+        report["validation_record"] = (
+            evidence.get("complete") is True
+            and evidence.get("prepared_sha256") == manifest["sha256"]
+            and evidence.get("review_sha256") == manifest["review_sha256"]
+            and evidence.get("results_sha256") == report["results_sha256"]
+        )
     return report
 
 
@@ -367,9 +443,59 @@ def validate(study):
         return validate_results(study)
 
 
+def write_failures(study, manifest, report):
+    """Use the validator's findings without rereading the native output files."""
+    rows = []
+    for stage, units in tasks(manifest["subjects"]).items():
+        missing = set(report["missing"][stage])
+        for task in units:
+            root = study.output(stage, task)
+            identity = [
+                task.subject,
+                task.position,
+                task.method,
+                stage,
+                task.repeat,
+                task.target,
+            ]
+            error = report["invalid"].get(f"{stage}/{task.key}")
+            if error or str(task.key) in missing:
+                rows.append([*identity, "", error or "missing"])
+            attempts = sorted((root / "attempts").glob("attempt_*"))
+            complete = None
+            if attempts and not error and str(task.key) not in missing:
+                complete = checked(root, verify_outputs=False)["attempt"]
+            for attempt in attempts:
+                failure = attempt / "failure.json"
+                if failure.exists():
+                    rows.append([*identity, attempt.name, read_json(failure)["error"]])
+                elif not error and int(attempt.name[8:]) != complete:
+                    rows.append([*identity, attempt.name, "interrupted"])
+    path = study.root / "failures.csv"
+    temporary = path.with_suffix(".tmp")
+    with temporary.open("w", newline="") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(
+            [
+                "subject",
+                "position",
+                "method",
+                "stage",
+                "repeat",
+                "target",
+                "attempt",
+                "error",
+            ]
+        )
+        writer.writerows(rows)
+    temporary.replace(path)
+    return len(rows)
+
+
 def validate_results(study):
     manifest = prepared(study, verify_all=True)
     report = inspect_results(study, manifest, verify_outputs=True)
+    report["failures"] = write_failures(study, manifest, report)
     scope = describe()
     counts = {key: scope[key] for key in ("charm", "meshes", "simulations")}
     if not report["complete"] or report["valid"] != sum(counts.values()):

@@ -37,15 +37,44 @@ LOCAL_TOOLS = (
     "flirt",
     "fsl_deface",
     "fslreorient2std",
+    "fslorient",
+    "fslswapdim",
+    "fslval",
+    "fslmaths",
+    "fslstats",
+    "fslroi",
+    "standard_space_roi",
+    "convert_xfm",
+    "robustfov",
+    "imtest",
+    "imcp",
+    "remove_ext",
+    "tmpnam",
+    "fslpython",
+    "dc",
     "bet",
     "mri_deface",
     "quickshear",
     "afni_refacer2",
     "3dAllineate",
+    "3dcalc",
+    "3dinfo",
+    "tcsh",
     "recon-all",
     "mri_convert",
 )
 STANAGE_TOOLS = ("charm", "sbatch", "scontrol", "squeue", "sacct")
+FSL_RESOURCES = (
+    "data/standard/MNI152_T1_1mm_brain.nii.gz",
+    "data/standard/MNI152_T1_1mm_BigFoV_facemask.nii.gz",
+    "etc/flirtsch/ID_MAT.mat",
+    "etc/flirtsch/xyztrans.sch",
+    "etc/flirtsch/MNI_to_MNI_BigFoV_facemask.mat",
+)
+AFNI_RESOURCES = (
+    "MNI152_2009_template_SSW.nii.gz",
+    "afni_refacer_shell_sym_2.1.nii.gz",
+)
 
 
 def describe():
@@ -227,6 +256,8 @@ def cohort(path):
     seen = set()
     for row in rows:
         subject = row["participant"]
+        if None in row or not all(row[k] and row[k].strip() for k in ("t1w", "t2w")):
+            raise ValueError(f"Expected one T1w and T2w for {subject}")
         pair = tuple((path.parent / row[k]).resolve() for k in ("t1w", "t2w"))
         for image in pair:
             if image in seen:
@@ -261,10 +292,17 @@ def check_image(image):
 
 def runtime():
     import simnibs
+    from simnibs.mesh_tools.meshing import create_mesh
+    from simnibs.simulation import fem
     from simnibs.simulation.sim_struct import TDCSLIST
+    from simnibs.utils.TI_utils import get_maxTI
 
     if simnibs.__version__ != VERSION:
         raise ValueError(f"Require SimNIBS {VERSION}, found {simnibs.__version__}")
+    if not all(
+        callable(fn) for fn in (create_mesh, fem.tdcs, fem.calc_fields, get_maxTI)
+    ):
+        raise ValueError("Missing SimNIBS meshing, FEM or TI API")
     settings = Path(simnibs.__file__).parent / "charm.ini"
     cond = {
         str(i): float(c.value)
@@ -278,6 +316,14 @@ def runtime():
         "charm_ini_sha256": file_hash(settings),
         "conductivity": cond,
     }
+
+
+def python_entry_point(tool):
+    with Path(shutil.which(tool)).open("rb") as src:
+        shebang = src.readline().decode().strip()
+    if not shebang.startswith("#!"):
+        raise ValueError(f"Expected Python entry point for {tool}")
+    return shebang[2:].split()
 
 
 def tool_versions():
@@ -308,38 +354,77 @@ def tool_versions():
             raise ValueError(f"Version check failed for {tool}")
         versions[tool] = output
     for tool in ("pydeface", "quickshear"):
-        script = Path(shutil.which(tool))
-        with script.open("rb") as src:
-            shebang = src.readline().decode().strip()
-        if not shebang.startswith("#!"):
-            raise ValueError(f"Expected Python entry point for {tool}")
-        interpreter = shebang[2:].split()
         versions[tool] = subprocess.check_output(
             [
-                *interpreter,
+                *python_entry_point(tool),
                 "-c",
-                "import importlib.metadata as m,sys; print(m.version(sys.argv[1]))",
+                "import importlib, importlib.metadata as m, sys; "
+                "importlib.import_module(sys.argv[1]); print(m.version(sys.argv[1]))",
                 tool,
             ],
             text=True,
             timeout=60,
         ).strip()
-    if VERSION not in versions["register"]:
+    if versions["register"] != VERSION:
         raise ValueError("register must be from SimNIBS 4.6.0")
+    if versions["quickshear"] != "1.2.0":
+        raise ValueError("Require QuickShear 1.2.0")
     return versions
 
 
-def preflight(study, *, stanage=False):
-    errors = [
-        f"Missing executable {tool}"
-        for tool in (STANAGE_TOOLS if stanage else LOCAL_TOOLS)
-        if not shutil.which(tool)
-    ]
+def tool_resources():
+    """Check the reference files used internally by the defacing programs."""
+    fsl = Path(os.environ["FSLDIR"])
+    afni = Path(shutil.which("afni_refacer2")).resolve().parent
+    paths = [fsl / name for name in FSL_RESOURCES]
+    paths.extend(afni / name for name in AFNI_RESOURCES)
+    templates = subprocess.check_output(
+        [
+            *python_entry_point("pydeface"),
+            "-c",
+            "from pydeface.utils import initial_checks; print(*initial_checks(), sep=chr(10))",
+        ],
+        text=True,
+        timeout=60,
+    ).splitlines()
+    if len(templates) != 2:
+        raise ValueError("Missing PyDeface registration template or face mask")
+    paths.extend(Path(name) for name in templates)
+    return {str(path): file_hash(path.resolve()) for path in paths}
+
+
+def check_defacing_space(study, remaining):
+    # Allow 1 GiB per outstanding participant plus 4 GiB for working files.
+    # Completed subjects already occupy space measured by disk_usage().
+    minimum = remaining + 4
+    free = shutil.disk_usage(study.root).free / 2**30
+    if free < minimum:
+        raise ValueError(f"Need {minimum} GiB free for defacing in {study.root}")
+    return minimum
+
+
+def preflight(study, *, stanage=False, deface_only=False):
+    if stanage and deface_only:
+        raise ValueError("Defacing is a local preparation step")
+    tools = STANAGE_TOOLS if stanage else LOCAL_TOOLS
+    if deface_only:
+        tools = tuple(
+            name for name in tools if name not in ("recon-all", "mri_convert")
+        )
+    errors = [f"Missing executable {tool}" for tool in tools if not shutil.which(tool)]
     report = {
         "scope": describe(),
         "errors": errors,
         "site": "stanage" if stanage else "local",
     }
+    if deface_only:
+        report["scope"] = {
+            "participants": N,
+            "positions": list(POSITIONS),
+            "methods": list(METHODS[1:]),
+            "defaced_pairs": N * len(POSITIONS) * (len(METHODS) - 1),
+            "intact_pairs": N * len(POSITIONS),
+        }
     try:
         settings = study.config
         report["settings_sha256"] = file_hash(study.root / "study.json")
@@ -347,7 +432,7 @@ def preflight(study, *, stanage=False):
         report["montages"] = {k: v.to_dict() for k, v in montages().items()}
         report["free_gib"] = shutil.disk_usage(study.root).free / 2**30
         minimum = settings["stanage_min_gib" if stanage else "local_min_gib"]
-        if report["free_gib"] < minimum:
+        if not deface_only and report["free_gib"] < minimum:
             errors.append(f"Need {minimum} GiB free in {study.root}")
         if stanage:
             if MODULE not in os.environ.get("LOADEDMODULES", "").split(":"):
@@ -357,7 +442,12 @@ def preflight(study, *, stanage=False):
             if not errors:
                 evidence = prepared(study, verify_all=True)
                 report["prepared_sha256"] = evidence["sha256"]
+                report["review_sha256"] = evidence["review_sha256"]
                 report["runtime"] = evidence["runtime"]
+                report["executables"] = {
+                    key: file_hash(Path(shutil.which(key)).resolve())
+                    for key in STANAGE_TOOLS
+                }
                 if (
                     subprocess.check_output(["charm", "--version"], text=True).strip()
                     != VERSION
@@ -366,9 +456,17 @@ def preflight(study, *, stanage=False):
         else:
             images = cohort(study.path("cohort"))
             files = [
-                study.path(k)
-                for k in ("cohort", "license", "brain_gca", "face_gca", "reference")
+                study.path(k) for k in ("cohort", "brain_gca", "face_gca", "reference")
             ]
+            if deface_only:
+                pending = sum(
+                    not (study.root / "preparation" / s / "complete.json").exists()
+                    for s in images
+                )
+                report["pending_participants"] = pending
+                report["minimum_free_gib"] = check_defacing_space(study, pending)
+            else:
+                files.append(study.path("license"))
             files.extend(p for pair in images.values() for p in pair)
             report["inputs"] = {str(p): file_hash(p) for p in files}
             if (
@@ -388,15 +486,19 @@ def preflight(study, *, stanage=False):
                     errors.append(f"{path} - {exc}")
             if not errors:
                 report["runtime"] = runtime()
+                import matplotlib
+
                 report["versions"] = tool_versions()
+                report["versions"]["matplotlib"] = matplotlib.__version__
+                report["resources"] = tool_resources()
                 report["executables"] = {
-                    key: file_hash(Path(shutil.which(key)).resolve())
-                    for key in LOCAL_TOOLS
+                    key: file_hash(Path(shutil.which(key)).resolve()) for key in tools
                 }
     except (
         KeyError,
         ValueError,
         RuntimeError,
+        TypeError,
         ImportError,
         OSError,
         subprocess.SubprocessError,

@@ -34,7 +34,51 @@ def test_wave_ranges():
         ex.wave("mesh_3").global_index(800)
 
 
+def test_stimulation_surfaces_use_triangle_area_and_channel_order(
+    tmp_path, monkeypatch
+):
+    import sys
+
+    nodes = np.array(
+        [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 4.0],
+            [3.0, 0.0, 4.0],
+            [0.0, 1.0, 4.0],
+            [0.0, 0.0, 7.0],
+            [1.0, 0.0, 7.0],
+            [0.0, 1.0, 7.0],
+        ]
+    )
+    mesh = SimpleNamespace(
+        nodes=SimpleNamespace(node_coord=nodes),
+        elm=SimpleNamespace(
+            tag1=np.array([2101, 2101, 2102]),
+            elm_type=np.array([2, 2, 2]),
+            node_number_list=np.array([[1, 2, 3, -1], [4, 5, 6, -1], [7, 8, 9, -1]]),
+        ),
+    )
+    reader = SimpleNamespace(read_msh=lambda path: mesh)
+    monkeypatch.setitem(sys.modules, "simnibs", SimpleNamespace(mesh_io=reader))
+    path = tmp_path / "geometry.msh"
+    path.write_text("synthetic")
+    centres = ex.electrode_centres(
+        {
+            "component_geometry_paths": {"1": str(path), "2": str(path)},
+            "electrode_names": {"1": ["F1", "F2"], "2": ["C3", "CP3"]},
+            "electrode_surface_tags": {"1": [2101, 2102], "2": [2101, 2102]},
+        }
+    )
+    np.testing.assert_allclose(centres["C3"], [5 / 6, 1 / 3, 3])
+    np.testing.assert_allclose(centres["F2"], [1 / 3, 1 / 3, 7])
+
+
 def test_native_runner_and_recovery(tmp_path, monkeypatch):
+    import csv
+    from defacing_experiment.ixi_study import analysis
+
     study, manifest = mock_study(tmp_path, monkeypatch)
 
     def head(study, manifest, task, out):
@@ -77,6 +121,7 @@ def test_native_runner_and_recovery(tmp_path, monkeypatch):
             return file_hash(path)
 
         def solve_component(self, source, output):
+            ex.logging.getLogger("simnibs").warning("synthetic calibration warning")
             output.write_text("field bytes")
             return output
 
@@ -97,6 +142,13 @@ def test_native_runner_and_recovery(tmp_path, monkeypatch):
     monkeypatch.setattr(ex, "SimNIBS46RemeshAdapter", Fake)
     monkeypatch.setattr(
         ex,
+        "electrode_centres",
+        lambda run: {
+            name: [1, 2, 3] for pair in run["electrode_names"].values() for name in pair
+        },
+    )
+    monkeypatch.setattr(
+        ex,
         "load_native_element_field",
         lambda *args: SimpleNamespace(
             values=np.array([0.3]), tetra_tags=np.array([2]), geometry_sha256="geometry"
@@ -111,6 +163,10 @@ def test_native_runner_and_recovery(tmp_path, monkeypatch):
     sims = [ex.run_task(study, "simulation_1", i) for i in range(2)]
     assert sims[0]["source_mesh_sha256"] == sims[1]["source_mesh_sha256"]
     assert [s["target"] for s in sims] == list(montages())
+    assert set(sims[1]["electrode_centres_mm"]) == {"F1", "F2", "C3", "CP3"}
+    task = tasks(manifest["subjects"])["simulation"][1]
+    log = ex.output_file(study, manifest, "simulation", task, "solver.log")
+    assert log.read_text().count("synthetic calibration warning") == 2
     calls[0]["mesh_path"].write_text("changed")
     with pytest.raises(ValueError, match="Checksum"):
         ex.run_task(study, "simulation_1", 1)
@@ -120,6 +176,45 @@ def test_native_runner_and_recovery(tmp_path, monkeypatch):
     assert report["invalid"]
     with pytest.raises(ValueError, match="incomplete"):
         ex.validate(study)
+    monkeypatch.setattr(analysis, "prepared", ex.prepared)
+    with pytest.raises(ValueError, match="incomplete"):
+        analysis.analyse(study)
+    with (study.root / "failures.csv").open() as stream:
+        rows = list(csv.DictReader(stream))
+    assert any(row["stage"] == "mesh" and "Checksum" in row["error"] for row in rows)
+    assert any(
+        row["stage"] == "simulation" and row["error"] == "missing" for row in rows
+    )
+
+
+def test_missing_native_component_cannot_pass_as_a_complete_simulation(
+    tmp_path, monkeypatch
+):
+    study, manifest = mock_study(tmp_path, monkeypatch)
+    task = tasks(manifest["subjects"])["simulation"][0]
+    parent = ex.parent("simulation", task)
+    mesh = study.output(*parent)
+
+    def build_mesh(out):
+        (out / "head.msh").write_text("mesh")
+        return {"mesh_sha256": file_hash(out / "head.msh")}
+
+    mesh_record = ex.produce(mesh, {}, build_mesh)
+    root = study.output("simulation", task)
+
+    def incomplete(out):
+        ti = out / "TI.msh"
+        ti.write_text("field")
+        return {
+            "target": task.target,
+            "source_mesh_sha256": mesh_record["metadata"]["mesh_sha256"],
+            "ti": ti.name,
+            "ti_sha256": file_hash(ti),
+        }
+
+    ex.produce(root, ex.identity(study, manifest, "simulation", task), incomplete)
+    with pytest.raises(ValueError, match="native"):
+        ex.result(study, manifest, "simulation", task)
 
 
 def test_full_validation_fails_if_one_native_result_missing(tmp_path, monkeypatch):
@@ -140,6 +235,9 @@ def test_full_validation_fails_if_one_native_result_missing(tmp_path, monkeypatc
     monkeypatch.setattr(ex, "result", verified)
     assert ex.validate(study)["simulations"] == 4800
     assert len(calls) == 7440
+    assert ex.status(study)["validation_record"]
+    (tmp_path / "validated.json").write_text("{}")
+    assert not ex.status(study)["validation_record"]
     (study.output("simulation", plan["simulation"][-1]) / "complete.json").unlink()
     with pytest.raises(ValueError, match="incomplete"):
         ex.validate(study)

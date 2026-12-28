@@ -45,6 +45,17 @@ def test_tied_cutoff_fractional_volume():
     np.testing.assert_allclose(weights, [0.2, 0.05, 0.15, 0.1])
 
 
+def test_placed_electrode_displacement_is_in_original_frame():
+    pose = np.array([[0, -1, 0, 3], [1, 0, 0, -7], [0, 0, 1, 2], [0, 0, 0, 1]])
+    baseline = {}
+    for method, point in [("intact", [1, 4, 0]), ("AFNI", [3, 5, 0])]:
+        task = a.Task("IXI100", "straightened", method, 1, "left_m1")
+        (row,) = a.placed_electrodes(task, {"C3": point}, pose, baseline)
+    assert (row["x_mm"], row["y_mm"], row["z_mm"]) == (-2, -4, 2)
+    assert (row["dx_mm"], row["dy_mm"], row["dz_mm"]) == (-1, 2, 0)
+    assert row["displacement_mm"] == pytest.approx(np.sqrt(5))
+
+
 def test_paired_contrasts_and_completeness():
     subjects = [f"IXI{i:03}" for i in range(100, 120)]
     rows = []

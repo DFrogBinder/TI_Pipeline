@@ -21,6 +21,7 @@ from .study import (
     LABELS,
     METHODS,
     POSITIONS,
+    check_defacing_space,
     check_image,
     code_hashes,
     cohort,
@@ -60,15 +61,23 @@ def cropped(image, grid, to_source):
     )
 
 
-def covering_grid(reference, sources):
+def covering_grid(reference, sources, *, spacing=None):
     """Expand the reference lattice by whole voxels to enclose both source FOVs."""
     ref = nib.as_closest_canonical(reference)
     affine = ref.affine.copy()
+    shape = np.array(ref.shape)
+    if spacing is not None:
+        # Preserve the original axes and head pose while matching the reference resolution.
+        native = nib.affines.voxel_sizes(affine)
+        shape = np.ceil(shape * native / spacing).astype(int)
+        affine = nib.affines.rescale_affine(
+            affine, np.asarray(ref.shape), spacing, shape
+        )
     points = np.concatenate(
         [corners(img, affine, to_source) for img, to_source in sources]
     )
     low = np.minimum(0, np.floor(points.min(axis=0) + 0.5 + 1e-6)).astype(int)
-    high = np.maximum(ref.shape, np.ceil(points.max(axis=0) + 0.5 - 1e-6)).astype(int)
+    high = np.maximum(shape, np.ceil(points.max(axis=0) + 0.5 - 1e-6)).astype(int)
     affine[:3, 3] = nib.affines.apply_affine(affine, low)
     grid = tuple(high - low), affine
     if any(cropped(img, grid, matrix) for img, matrix in sources):
@@ -141,9 +150,12 @@ def removal(original, output, keep=None):
             or np.any((keep < 0) | (keep > 1))
         ):
             raise ValueError("Invalid retention mask")
-        mask = 1 - keep
+        # PyDeface's interpolated keep mask can contain very small fractions.
+        # Preserve these in the saved complement and apply the original directly.
+        mask = 1 - keep.astype(np.float64)
         ambiguous = np.zeros(original.shape, dtype=bool)
-    if not np.allclose(original * (1 - mask), output, atol=1e-5, rtol=1e-5):
+    retention = keep if keep is not None else 1 - mask
+    if not np.allclose(original * retention, output, atol=1e-5, rtol=1e-5):
         raise ValueError("Removal mask does not reproduce the tool output")
     if not np.any((mask > 0) & (original != 0)) or not np.any(output):
         raise ValueError("Empty removal or empty defaced image")
@@ -214,19 +226,33 @@ def deface(study, method, source, dest):
     run(cmd, dest)
     if method == "PyDeface" and (dest / "input_pydeface_mask.nii.gz").exists():
         (dest / "input_pydeface_mask.nii.gz").rename(keep_path)
+    if method == "AFNI" and not raw.exists():
+        # afni_refacer2 2.7 appends the mode to the prefix even for a single mode.
+        (dest / "tool.deface.nii.gz").rename(raw)
     output = same_grid(nib.load(raw), t1)
     keep = (
         same_grid(nib.load(keep_path), t1)
         if method in ("FSL-Deface", "PyDeface")
         else None
     )
-    mask, ambiguous = removal(original, output, keep)
+    face_path = dest / "tool.face.nii.gz"
+    if method == "AFNI" and face_path.exists():
+        face = same_grid(nib.load(face_path), t1)
+        if not np.isfinite(face).all() or not np.any(face):
+            raise ValueError("Invalid AFNI face volume")
+        # AFNI's -isola can also remove isolated voxels outside the face.
+        ambiguous = (face == 0) & (original != 0) & (output == 0)
+        keep = ((face == 0) & ~ambiguous).astype(np.float32)
+        mask, _ = removal(original, output, keep)
+    else:
+        mask, ambiguous = removal(original, output, keep)
     if keep is None:
         ambiguous |= (original == 0) & (t2 != 0)
-    if not np.any(t2 * (1 - mask)):
+    masked_t2 = t2 * (keep if keep is not None else 1 - mask)
+    if not np.any(masked_t2):
         raise ValueError(f"{method} removed all T2w signal")
     save(dest / "t1.nii.gz", output, t1.affine)
-    save(dest / "t2.nii.gz", t2 * (1 - mask), t1.affine)
+    save(dest / "t2.nii.gz", masked_t2, t1.affine)
     save(dest / "removal.nii.gz", mask, t1.affine)
     save(dest / "ambiguous.nii.gz", ambiguous.astype(np.uint8), t1.affine)
     overlay(dest / "removal.png", original, mask, mask=True)
@@ -279,7 +305,7 @@ def make_atlas(study, subject, t1, directory):
     shutil.copyfile(path, directory / "atlas.nii.gz")
 
 
-def prepare_subject(study, subject, pair, directory):
+def prepare_subject(study, subject, pair, directory, *, deface_only=False):
     t1, t2 = (check_image(nib.load(path)) for path in pair)
     reference = check_image(nib.load(study.path("reference")))
     t1_to_t2 = register(directory, *pair, "aligned_t2")
@@ -287,7 +313,8 @@ def prepare_subject(study, subject, pair, directory):
         directory, study.path("reference"), pair[0], "aligned_head"
     )
     np.savetxt(directory / "t2_to_t1.txt", np.linalg.inv(t1_to_t2))
-    make_atlas(study, subject, pair[0], directory)
+    if not deface_only:
+        make_atlas(study, subject, pair[0], directory)
     run(["bet", str(pair[0]), "bet.nii.gz", "-R", "-m"], directory)
     brain = check_image(nib.load(directory / "bet_mask.nii.gz"))
     if not np.isin(same_grid(brain, t1), [0, 1]).all():
@@ -300,7 +327,8 @@ def prepare_subject(study, subject, pair, directory):
         source = base / "intact"
         source.mkdir(parents=True)
         to_t2 = t1_to_t2 @ to_t1
-        grid = covering_grid(fixed, [(t1, to_t1), (t2, to_t2)])
+        spacing = nib.affines.voxel_sizes(reference.affine) if deface_only else None
+        grid = covering_grid(fixed, [(t1, to_t1), (t2, to_t2)], spacing=spacing)
         np.savetxt(base / "to_original.txt", to_t1)
         np.savetxt(base / "from_original.txt", np.linalg.inv(to_t1))
         np.savetxt(base / "to_t2.txt", to_t2)
@@ -335,9 +363,9 @@ def prepare_subject(study, subject, pair, directory):
     return {"subject": subject, "positions": list(POSITIONS), "methods": list(METHODS)}
 
 
-def prepare(study):
+def prepare(study, *, deface_only=False):
     with lock(study.root / ".prepare.lock"):
-        report = preflight(study)
+        report = preflight(study, deface_only=deface_only)
         if not report["ready"]:
             return report
         pairs = cohort(study.path("cohort"))
@@ -350,22 +378,52 @@ def prepare(study):
                 "code",
                 "inputs",
                 "executables",
+                "resources",
             )
         }
         records = {}
+        if deface_only:
+            stable["mode"] = "deface_only"
+            remaining = report["pending_participants"]
         for subject, pair in pairs.items():
             root = study.root / "preparation" / subject
             inputs = {"study": digest(stable), "subject": subject}
             for path in pair:
                 verify(path, stable["inputs"][str(path)])
+            if deface_only and not (root / "complete.json").exists():
+                check_defacing_space(study, remaining)
+                remaining -= 1
             receipt = produce(
-                root, inputs, lambda out: prepare_subject(study, subject, pair, out)
+                root,
+                inputs,
+                lambda out: prepare_subject(
+                    study, subject, pair, out, deface_only=deface_only
+                ),
             )
             records[subject] = receipt["sha256"]
         for name, expected in stable["inputs"].items():
             verify(Path(name), expected)
+        for name, expected in stable["resources"].items():
+            verify(Path(name).resolve(), expected)
+        for tool, checksum in stable["executables"].items():
+            executable = shutil.which(tool)
+            if not executable:
+                raise ValueError(f"Missing executable {tool}")
+            verify(Path(executable).resolve(), checksum)
         manifest = {**stable, "subjects": list(pairs), "records": records}
         manifest["sha256"] = digest(manifest)
+        if deface_only:
+            path = study.root / "defaced.json"
+            if path.exists() and read_json(path) != manifest:
+                raise ValueError("Defacing differs from the existing study")
+            write_json_atomic(path, manifest)
+            return {
+                "ready": True,
+                "defaced": len(records),
+                "defaced_pairs": report["scope"]["defaced_pairs"],
+                "manifest": str(path),
+                "sha256": manifest["sha256"],
+            }
         if study.manifest.exists() and read_json(study.manifest) != manifest:
             raise ValueError("Preparation differs from the existing study")
         write_json_atomic(study.manifest, manifest)

@@ -25,6 +25,11 @@ def main():
     )
     parser.add_argument("--data-root", type=Path)
     parser.add_argument(
+        "--deface-only",
+        action="store_true",
+        help="Prepare both head positions and all five defacers without a local atlas",
+    )
+    parser.add_argument(
         "--stanage",
         action="store_true",
         help="Check the transferred study and Stanage runtime",
@@ -37,14 +42,20 @@ def main():
         return 0
     if not args.data_root:
         parser.error("--data-root is required")
+    if args.deface_only and (
+        args.stanage or args.command not in ("preflight", "prepare")
+    ):
+        parser.error("--deface-only is for local preflight and preparation")
     try:
         study = Study(args.data_root)
         if args.command == "preflight":
-            report = preflight(study, stanage=args.stanage)
+            report = preflight(
+                study, stanage=args.stanage, deface_only=args.deface_only
+            )
         elif args.command == "prepare":
             from .preparation import prepare
 
-            report = prepare(study)
+            report = prepare(study, deface_only=args.deface_only)
         elif args.command == "analyse":
             from .analysis import analyse
 

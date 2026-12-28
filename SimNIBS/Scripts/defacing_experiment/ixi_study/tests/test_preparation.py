@@ -35,6 +35,31 @@ def test_rigid_direction_and_expanded_grid():
         prep.rigid(np.diag([1, 2, 1, 1]))
 
 
+def test_original_grid_matches_reference_spacing_without_rotating_head():
+    from scipy.spatial.transform import Rotation
+
+    affine = np.eye(4)
+    affine[:3, :3] = Rotation.from_euler("x", 12, degrees=True).as_matrix() @ np.diag(
+        [0.94, 0.94, 1.2]
+    )
+    source = image(np.ones((15, 20, 25)), affine)
+    grid = prep.covering_grid(source, [(source, np.eye(4))], spacing=np.ones(3))
+    np.testing.assert_allclose(nib.affines.voxel_sizes(grid[1]), 1)
+    np.testing.assert_allclose(
+        grid[1][:3, :3], affine[:3, :3] / nib.affines.voxel_sizes(affine)
+    )
+    assert not prep.cropped(source, grid, np.eye(4))
+
+
+def test_fractional_pydeface_mask_preserves_small_retention():
+    original = np.full((2, 2, 2), 5000, dtype=np.float32)
+    keep = np.ones_like(original)
+    keep[0] = 8.856878e-6
+    mask, ambiguous = prep.removal(original, original * keep, keep)
+    np.testing.assert_array_equal(1 - mask, keep)
+    assert not ambiguous.any()
+
+
 def test_transfer_and_ambiguity():
     a = np.ones((9, 9, 9))
     b = a * 42
@@ -60,6 +85,8 @@ def test_transfer_and_ambiguity():
 def test_defacer_contract(method, tmp_path, monkeypatch):
     a = np.ones((9, 10, 11), "f4")
     b = a * 2
+    if method == "AFNI":
+        a[0, 0, 0] = 0
     brain = a.copy()
     brain[:4] = 0
     for name, data in [("t1", a), ("t2", b), ("brain", brain)]:
@@ -72,9 +99,16 @@ def test_defacer_contract(method, tmp_path, monkeypatch):
         calls.append(cmd)
         keep = a.copy()
         keep[:2] = 0
-        nib.save(image(a * keep), cwd / "tool.nii.gz")
+        filename = "tool.deface.nii.gz" if method == "AFNI" else "tool.nii.gz"
+        nib.save(image(a * keep), cwd / filename)
         if method in ("PyDeface", "FSL-Deface"):
             nib.save(image(keep), cwd / "keep.nii.gz")
+        elif method == "AFNI":
+            # AFNI reports the face region separately and can discard isolated signal.
+            nib.save(image(1 - keep), cwd / "tool.face.nii.gz")
+            output = a * keep
+            output[3, 0, 0] = 0
+            nib.save(image(output), cwd / filename)
 
     monkeypatch.setattr(prep, "run", fake)
     dest = tmp_path / method
@@ -87,6 +121,10 @@ def test_defacer_contract(method, tmp_path, monkeypatch):
     )
     assert not nib.load(dest / "t2.nii.gz").get_fdata()[:2].any()
     assert (dest / "qc.json").exists()
+    if method == "AFNI":
+        assert nib.load(dest / "t2.nii.gz").get_fdata()[3, 0, 0] == 0
+        assert nib.load(dest / "ambiguous.nii.gz").get_fdata()[0, 0, 0] == 0
+        assert nib.load(dest / "ambiguous.nii.gz").get_fdata()[3, 0, 0] == 1
 
 
 def test_attempts_preserve_failure_and_reject_corruption(tmp_path):
@@ -116,7 +154,8 @@ def test_attempts_preserve_failure_and_reject_corruption(tmp_path):
         checked(root)
 
 
-def test_prepare_subject_reuses_transforms(tmp_path, monkeypatch):
+@pytest.mark.parametrize("deface_only", [False, True])
+def test_prepare_subject_reuses_transforms(tmp_path, monkeypatch, deface_only):
     subject = "IXI100"
     t1 = np.zeros((12, 12, 12), dtype=np.float32)
     t1[2:10, 2:10, 2:10] = 1
@@ -149,10 +188,12 @@ def test_prepare_subject_reuses_transforms(tmp_path, monkeypatch):
         subject,
         (tmp_path / "t1.nii.gz", tmp_path / "t2.nii.gz"),
         tmp_path,
+        deface_only=deface_only,
     )
-    assert (
-        calls == ["aligned_t2", "aligned_head", "atlas", "bet"] + list(METHODS[1:]) * 2
-    )
+    expected = ["aligned_t2", "aligned_head"]
+    if not deface_only:
+        expected.append("atlas")
+    assert calls == expected + ["bet"] + list(METHODS[1:]) * 2
     for pos in ("original", "straightened"):
         brain, a, b = [
             nib.load(tmp_path / pos / "intact" / f"{name}.nii.gz").get_fdata()
@@ -178,8 +219,9 @@ def test_oblique_nifti_header_agrees_with_charm(tmp_path):
     np.testing.assert_allclose(img.get_qform(), img.get_sform(), rtol=1e-5, atol=1e-6)
 
 
+@pytest.mark.parametrize("deface_only", [False, True])
 def test_failed_preparation_blocks_review_and_checks_transferred_files(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, deface_only
 ):
     import csv
     from defacing_experiment.ixi_study.study import code_hashes
@@ -195,17 +237,33 @@ def test_failed_preparation_blocks_review_and_checks_transferred_files(
         "code": code_hashes(),
         "inputs": {},
         "executables": {},
+        "resources": {},
     }
     monkeypatch.setattr(prep, "runtime", lambda: report["runtime"])
-    monkeypatch.setattr(prep, "preflight", lambda *a: report)
+    monkeypatch.setattr(prep, "preflight", lambda *a, **kwargs: report)
     monkeypatch.setattr(prep, "cohort", lambda *a: {s: () for s in subjects})
     monkeypatch.setattr(Study, "path", lambda *a: tmp_path)
 
-    def make(study, subject, pair, out):
+    def make(study, subject, pair, out, **kwargs):
         (out / "scan").write_text(subject)
         return {"subject": subject}
 
     monkeypatch.setattr(prep, "prepare_subject", make)
+    if deface_only:
+        report.update(pending_participants=20, scope={"defaced_pairs": 200})
+        result = prep.prepare(study, deface_only=True)
+        assert result["defaced"] == 20
+        assert result["defaced_pairs"] == 200
+        assert (tmp_path / "defaced.json").is_file()
+        assert not study.manifest.exists()
+        assert not (tmp_path / "review.csv").exists()
+        assert prep.prepare(study, deface_only=True) == result
+        (tmp_path / "preparation/IXI100/attempts/attempt_001/scan").write_text(
+            "corrupted"
+        )
+        with pytest.raises(ValueError, match="Checksum"):
+            prep.prepare(study, deface_only=True)
+        return
     prep.prepare(study)
     with pytest.raises(ValueError, match="pending"):
         prep.prepared(study)

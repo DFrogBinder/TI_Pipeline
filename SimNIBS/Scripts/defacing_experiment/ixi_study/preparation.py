@@ -6,6 +6,8 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
+from time import strftime
 
 import nibabel as nib
 import numpy as np
@@ -33,6 +35,15 @@ from .study import (
     validate_ids,
     verify,
 )
+
+
+# The only preparation change since this revision is the conditional MRI_Deface
+# retry and terminal progress. All other code, data and tool hashes must match.
+PRE_RETRY_SHA256 = "205919a72ac1361791aee077a5412baee8bbfedff3e5321f7ecc493510c20cd7"
+
+
+def progress(message):
+    print(f"{strftime('%H:%M:%S')} {message}", file=sys.stderr, flush=True)
 
 
 def rigid(matrix):
@@ -108,6 +119,12 @@ def save(path, data, affine):
     nib.save(img, path)
 
 
+class ToolFailure(RuntimeError):
+    def __init__(self, tool, returncode, cwd):
+        super().__init__(f"{tool} failed with {returncode} in {cwd}")
+        self.returncode = returncode
+
+
 def run(cmd, cwd):
     env = dict(os.environ, FSLOUTPUTTYPE="NIFTI_GZ", TMPDIR=str(cwd))
     with (cwd / "commands.log").open("a") as log:
@@ -116,7 +133,7 @@ def run(cmd, cwd):
             cmd, cwd=cwd, env=env, stdout=log, stderr=subprocess.STDOUT
         )
     if result.returncode:
-        raise RuntimeError(f"{cmd[0]} failed with {result.returncode} in {cwd}")
+        raise ToolFailure(cmd[0], result.returncode, cwd)
 
 
 def register(directory, fixed, moving, name):
@@ -218,6 +235,33 @@ def overlay(path, base, extra, *, mask=False):
     fig.savefig(path, dpi=110)
 
 
+def retry_mri_deface(cmd, dest, t1, original, brain):
+    # FreeSurfer's GCA reports an atlas white-matter mean of 144. Use the
+    # upper quartile of the brain signal as a robust scale for this retry.
+    reference = float(np.percentile(original[brain], 75))
+    if not np.isfinite(reference) or reference <= 0:
+        raise ValueError("Invalid brain intensity for MRI_Deface retry")
+    # Keep float32 so mri_deface performs its usual internal conformation.
+    # A uint8 input skips that step and can misalign the atlas.
+    scaled = np.clip(original * (144 / reference), 1, 255)
+    scaled[original == 0] = 0
+    path = dest / "input_scaled.nii.gz"
+    save(path, scaled, t1.affine)
+    retry = [cmd[0], "-noiscale", path.name, *cmd[2:]]
+    progress("  MRI_Deface retry with scaled T1w intensities")
+    run(retry, dest)
+    return (
+        retry,
+        scaled,
+        {
+            "reason": "GCAhistoScaleImageIntensities: could not find wm peak",
+            "initial_command": cmd,
+            "brain_p75": reference,
+            "target": 144,
+        },
+    )
+
+
 def deface(study, method, source, dest):
     dest.mkdir()
     t1 = nib.load(source / "t1.nii.gz")
@@ -247,7 +291,18 @@ def deface(study, method, source, dest):
         cmd = ["afni_refacer2", "-input", src, "-mode_deface", "-prefix", raw.name]
     else:
         raise ValueError(f"Unknown defacer {method}")
-    run(cmd, dest)
+    retry = None
+    try:
+        run(cmd, dest)
+    except ToolFailure as exc:
+        if (
+            method != "MRI_Deface"
+            or exc.returncode != 252
+            or b"GCAhistoScaleImageIntensities: could not find wm peak"
+            not in (dest / "commands.log").read_bytes()
+        ):
+            raise
+        cmd, scaled, retry = retry_mri_deface(cmd, dest, t1, original, brain)
     if method == "PyDeface" and (dest / "input_pydeface_mask.nii.gz").exists():
         (dest / "input_pydeface_mask.nii.gz").rename(keep_path)
     if method == "AFNI" and not raw.exists():
@@ -269,6 +324,10 @@ def deface(study, method, source, dest):
         ambiguous = (face == 0) & (original != 0) & (output == 0)
         keep = ((face == 0) & ~ambiguous).astype(np.float32)
         mask, _ = removal(original, output, keep, exact=True)
+    elif retry:
+        # Only the mask transfers from the scaled tool output to the study pair.
+        mask, ambiguous = removal(scaled, output, exact=True)
+        output = original * (1 - mask)
     else:
         mask, ambiguous = removal(original, output, keep)
     if keep is None:
@@ -286,13 +345,16 @@ def deface(study, method, source, dest):
         {
             "command": cmd,
             "method": method,
+            "retry": retry,
             "afni_face_grid": face_grid,
             "inferred": keep is None,
             "removed_voxels": int(np.count_nonzero(mask)),
             "ambiguous_voxels": int(ambiguous.sum()),
             "brain_overlap_voxels": int(np.count_nonzero(brain & (mask > 0))),
             "partial_voxels": int(np.count_nonzero((mask > 0) & (mask < 1))),
-            "review_required": bool(ambiguous.any() or np.any(brain & (mask > 0))),
+            "review_required": bool(
+                retry or ambiguous.any() or np.any(brain & (mask > 0))
+            ),
         },
     )
 
@@ -334,13 +396,19 @@ def make_atlas(study, subject, t1, directory):
 def prepare_subject(study, subject, pair, directory, *, deface_only=False):
     t1, t2 = (check_image(nib.load(path)) for path in pair)
     reference = check_image(nib.load(study.path("reference")))
+    if deface_only:
+        progress(f"{subject}  Aligning T2w to T1w")
     t1_to_t2 = register(directory, *pair, "aligned_t2")
+    if deface_only:
+        progress(f"{subject}  Aligning T1w to the reference")
     straight_to_t1 = register(
         directory, study.path("reference"), pair[0], "aligned_head"
     )
     np.savetxt(directory / "t2_to_t1.txt", np.linalg.inv(t1_to_t2))
     if not deface_only:
         make_atlas(study, subject, pair[0], directory)
+    if deface_only:
+        progress(f"{subject}  Computing the BET brain mask")
     run(["bet", str(pair[0]), "bet.nii.gz", "-R", "-m"], directory)
     brain = check_image(nib.load(directory / "bet_mask.nii.gz"))
     if not np.isin(same_grid(brain, t1), [0, 1]).all():
@@ -349,6 +417,8 @@ def prepare_subject(study, subject, pair, directory, *, deface_only=False):
         ("original", t1, np.eye(4)),
         ("straightened", reference, straight_to_t1),
     ):
+        if deface_only:
+            progress(f"{subject}  {position}  Preparing intact images")
         base = directory / position
         source = base / "intact"
         source.mkdir(parents=True)
@@ -379,7 +449,9 @@ def prepare_subject(study, subject, pair, directory, *, deface_only=False):
                 "cropped": False,
             },
         )
-        for method in METHODS[1:]:
+        for index, method in enumerate(METHODS[1:], 1):
+            if deface_only:
+                progress(f"{subject}  {position}  {index}/5  {method}")
             try:
                 deface(study, method, source, base / method)
             except Exception as exc:
@@ -391,6 +463,8 @@ def prepare_subject(study, subject, pair, directory, *, deface_only=False):
 
 def prepare(study, *, deface_only=False):
     with lock(study.root / ".prepare.lock"):
+        if deface_only:
+            progress("Checking input scans, tools and storage")
         report = preflight(study, deface_only=deface_only)
         if not report["ready"]:
             return report
@@ -408,17 +482,34 @@ def prepare(study, *, deface_only=False):
             )
         }
         records = {}
+        reused = []
         if deface_only:
             stable["mode"] = "deface_only"
             remaining = report["pending_participants"]
-        for subject, pair in pairs.items():
+            earlier_code = {
+                **stable["code"],
+                "defacing_experiment/ixi_study/preparation.py": PRE_RETRY_SHA256,
+            }
+            earlier_study = digest({**stable, "code": earlier_code})
+        study_hash = digest(stable)
+        for index, (subject, pair) in enumerate(pairs.items(), 1):
             root = study.root / "preparation" / subject
-            inputs = {"study": digest(stable), "subject": subject}
+            inputs = {"study": study_hash, "subject": subject}
             for path in pair:
                 verify(path, stable["inputs"][str(path)])
-            if deface_only and not (root / "complete.json").exists():
-                check_defacing_space(study, remaining)
-                remaining -= 1
+            if deface_only:
+                label = f"[{index}/{len(pairs)}] {subject}"
+                completed = root / "complete.json"
+                if completed.exists():
+                    progress(f"{label}  Verifying completed files")
+                    previous = {"study": earlier_study, "subject": subject}
+                    if read_json(completed)["inputs"] == previous:
+                        inputs = previous
+                        reused.append(subject)
+                else:
+                    check_defacing_space(study, remaining)
+                    remaining -= 1
+                    progress(f"{label}  Starting preparation")
             receipt = produce(
                 root,
                 inputs,
@@ -427,6 +518,8 @@ def prepare(study, *, deface_only=False):
                 ),
             )
             records[subject] = receipt["sha256"]
+            if deface_only:
+                progress(f"{label}  Complete")
         for name, expected in stable["inputs"].items():
             verify(Path(name), expected)
         for name, expected in stable["resources"].items():
@@ -437,6 +530,12 @@ def prepare(study, *, deface_only=False):
                 raise ValueError(f"Missing executable {tool}")
             verify(Path(executable).resolve(), checksum)
         manifest = {**stable, "subjects": list(pairs), "records": records}
+        if reused:
+            manifest["prior_defacing"] = {
+                "subjects": reused,
+                "study_sha256": earlier_study,
+                "code": earlier_code,
+            }
         manifest["sha256"] = digest(manifest)
         if deface_only:
             path = study.root / "defaced.json"

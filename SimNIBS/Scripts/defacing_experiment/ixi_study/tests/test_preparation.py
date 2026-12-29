@@ -161,6 +161,63 @@ def test_afni_face_rejects_mismatched_lattice(change):
         prep.afni_face(image(np.ones(shape), face), t1)
 
 
+@pytest.mark.parametrize(
+    "status,diagnostic,retry",
+    [
+        (252, "GCAhistoScaleImageIntensities: could not find wm peak", True),
+        (252, "unrelated error", False),
+        (1, "GCAhistoScaleImageIntensities: could not find wm peak", False),
+    ],
+)
+def test_mri_deface_retry_preserves_original_signal(
+    tmp_path, monkeypatch, status, diagnostic, retry
+):
+    a = np.full((6, 6, 6), 3200.5, dtype=np.float32)
+    a[0] = 0
+    a[1] = 0.02
+    a[2] = 11500
+    brain = np.zeros_like(a)
+    brain[3:] = 1
+    for name, data in [("t1", a), ("t2", a + 1), ("brain", brain)]:
+        nib.save(image(data), tmp_path / f"{name}.nii.gz")
+    monkeypatch.setattr(Study, "path", lambda self, key: tmp_path / key)
+    monkeypatch.setattr(prep, "overlay", lambda *args, **kwargs: None)
+    dest = tmp_path / "MRI_Deface"
+    calls = []
+
+    def fake(cmd, cwd):
+        calls.append(cmd)
+        if len(calls) == 1:
+            (cwd / "commands.log").write_bytes(diagnostic.encode() + b"\0")
+            raise prep.ToolFailure(cmd[0], status, cwd)
+        assert cmd[1:3] == ["-noiscale", "input_scaled.nii.gz"]
+        scaled = nib.load(cwd / cmd[2])
+        assert scaled.header.get_data_dtype() == np.float32
+        data = np.asarray(scaled.dataobj).copy()
+        assert np.array_equal(data == 0, a == 0)
+        assert data.max() == 255 and np.all(data[brain > 0] == 144)
+        data[1] = 0
+        nib.save(image(data), cwd / cmd[-1])
+
+    monkeypatch.setattr(prep, "run", fake)
+    if not retry:
+        with pytest.raises(prep.ToolFailure):
+            prep.deface(Study(tmp_path), "MRI_Deface", tmp_path, dest)
+        assert len(calls) == 1
+        return
+    prep.deface(Study(tmp_path), "MRI_Deface", tmp_path, dest)
+    assert len(calls) == 2
+    qc = prep.read_json(dest / "qc.json")
+    assert qc["retry"]["initial_command"] == calls[0]
+    assert qc["command"] == calls[1] and qc["review_required"]
+    mask = nib.load(dest / "removal.nii.gz").get_fdata()
+    assert np.all(mask[1] == 1) and np.count_nonzero(mask) == a[1].size
+    for name, original in [("t1", a), ("t2", a + 1)]:
+        np.testing.assert_array_equal(
+            nib.load(dest / f"{name}.nii.gz").get_fdata(), original * (1 - mask)
+        )
+
+
 def test_attempts_preserve_failure_and_reject_corruption(tmp_path):
     source = tmp_path / "input"
     source.write_text("data")
@@ -284,14 +341,32 @@ def test_failed_preparation_blocks_review_and_checks_transferred_files(
 
     monkeypatch.setattr(prep, "prepare_subject", make)
     if deface_only:
-        report.update(pending_participants=20, scope={"defaced_pairs": 200})
+        # A completed participant from before the retry must retain its receipt.
+        earlier = {k: v for k, v in report.items() if k != "ready"}
+        earlier["mode"] = "deface_only"
+        earlier["code"] = {
+            **report["code"],
+            "defacing_experiment/ixi_study/preparation.py": prep.PRE_RETRY_SHA256,
+        }
+        inputs = {"study": prep.digest(earlier), "subject": subjects[0]}
+        root = tmp_path / "preparation" / subjects[0]
+        receipt = produce(root, inputs, lambda out: make(study, subjects[0], (), out))
+        report.update(pending_participants=19, scope={"defaced_pairs": 200})
         result = prep.prepare(study, deface_only=True)
         assert result["defaced"] == 20
         assert result["defaced_pairs"] == 200
         assert (tmp_path / "defaced.json").is_file()
+        manifest = prep.read_json(tmp_path / "defaced.json")
+        assert manifest["prior_defacing"]["subjects"] == [subjects[0]]
+        assert manifest["prior_defacing"]["study_sha256"] == inputs["study"]
+        assert checked(root) == receipt
         assert not study.manifest.exists()
         assert not (tmp_path / "review.csv").exists()
         assert prep.prepare(study, deface_only=True) == result
+        report["versions"] = {"mri_deface": "changed"}
+        with pytest.raises(ValueError, match="Changed inputs"):
+            prep.prepare(study, deface_only=True)
+        report["versions"] = {}
         (tmp_path / "preparation/IXI100/attempts/attempt_001/scan").write_text(
             "corrupted"
         )
